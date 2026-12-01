@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-
-// These tests exercise pure grouping/validation logic, not API operations.
+// This test checks pure data grouping/validation, not API or authentication.
+// Prevent ApiConnector -> router -> Keycloak from initializing in Node.
 vi.mock('@/utils/ApiConnector', () => ({
-  apiConnector: {},
+  apiConnector: {
+    postxResource: vi.fn(),
+    BWD: { fetchUvData: vi.fn() },
+  },
 }));
 
 import { flattenStelleMethods } from '../../src/composables/bwd/stelleMethods';
