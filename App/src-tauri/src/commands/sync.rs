@@ -67,3 +67,16 @@ pub async fn sync_apply_creates(db: State<'_, ClientDb>, resource: String, local
 pub async fn sync_list_conflicts(db: State<'_, ClientDb>) -> Result<Vec<Value>, String> {
     sync::list_open(&db.0).await
 }
+#[tauri::command]
+pub async fn sync_resolve_conflict(
+    db: State<'_, ClientDb>,
+    conflict_id: String,
+    choice: String,
+) -> Result<(), String> {
+    sync::resolve_conflict(
+        &db.0,
+        &conflict_id,
+        &choice,
+    )
+    .await
+}

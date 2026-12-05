@@ -85,7 +85,7 @@ async function load() {
     return;
   }
   try {
-    const all = await listConflicts() as Array<Record<string, unknown>>;
+    const all = await listConflicts();
     conflicts.value = all
       .filter((c) => c.table === props.table && Number(c.id) === id)
       .map((c) => ({ field: String(c.field), serverValue: c.serverValue }));

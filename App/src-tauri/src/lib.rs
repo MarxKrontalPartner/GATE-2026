@@ -36,6 +36,7 @@ pub fn run() {
             commands::sync::sync_take_pending,
             commands::sync::sync_apply,
             commands::sync::sync_list_conflicts,
+            commands::sync::sync_resolve_conflict,
             commands::sync::sync_take_creates,
             commands::sync::sync_apply_creates,
         ])

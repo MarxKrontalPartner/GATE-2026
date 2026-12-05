@@ -132,4 +132,28 @@ export function syncAll(headers: Record<string, string> = {}): Promise<SyncResul
 }
 
 /** Stored conflicts (read only; nothing changes them yet). */
-export const listConflicts = () => invoke<unknown[]>('sync_list_conflicts');
+export interface SyncConflict {
+    conflictId: string;
+    table: string;
+    id: number;
+    field: string;
+    serverValue: unknown;
+    newValue: unknown;
+    serverVersion: number | null;
+    createdAt: string;
+}
+
+export type ConflictChoice = 'local' | 'server';
+
+export const listConflicts = () =>
+    invoke<SyncConflict[]>('sync_list_conflicts');
+
+export const resolveConflict = (
+    conflictId: string,
+    choice: ConflictChoice
+): Promise<void> => {
+    return invoke<void>('sync_resolve_conflict', {
+        conflictId,
+        choice,
+    });
+};

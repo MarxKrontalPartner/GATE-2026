@@ -298,6 +298,113 @@ pub(crate) async fn resolve_conflicts_by_online_save<C: ConnectionTrait>(c: &C, 
     }
     Ok(())
 }
+/// Resolves one stored field-level conflict without affecting
+/// other conflicts or unrelated pending changes.
+pub async fn resolve_conflict(
+    db: &DatabaseConnection,
+    conflict_id: &str,
+    choice: &str,
+) -> Result<(), String> {
+    if !matches!(choice, "local" | "server") {
+        return Err("Invalid conflict resolution choice".into());
+    }
+
+    let txn = db.begin().await.map_err(err)?;
+
+    let conflict = conflicts::Entity::find_by_id(
+        conflict_id.to_string()
+    )
+    .one(&txn)
+    .await
+    .map_err(err)?
+    .ok_or("Conflict not found")?;
+
+    if conflict.status != "unresolved" {
+        return Err("Conflict has already been resolved".into());
+    }
+
+    let table = conflict.entity_table.clone();
+    let pk = conflict.local_pk.clone();
+    let field = conflict.column_name.clone();
+    let id: i64 = pk.parse().map_err(err)?;
+
+    let sync = domain_service::sync_spec(&table)
+        .ok_or("Unsupported synchronization table")?;
+
+    if !sync.fields.contains(&field.as_str()) {
+        return Err("Unsupported conflict field".into());
+    }
+
+    let resource = table
+        .strip_prefix("bauwerksdiagnostik_")
+        .ok_or("Unsupported domain table")?;
+
+    let spec = domain_service::resource(resource)?;
+
+    let selected_value = if choice == "local" {
+        conflict.new_value.clone()
+    } else {
+        conflict.server_value.clone()
+    };
+
+    let mut payload = serde_json::Map::new();
+    payload.insert(field.clone(), selected_value.clone());
+
+    crate::repositories::domain_repository::apply_server_row(
+        &txn,
+        spec,
+        id,
+        &Value::Object(payload),
+    )
+    .await?;
+
+    // Keep local: rebase the pending change against the server.
+    // Keep server: remove the pending change for this field.
+    set_change(
+        &txn,
+        &table,
+        &pk,
+        &field,
+        &conflict.server_value,
+        &selected_value,
+    )
+    .await?;
+
+    let resolution_status = if choice == "local" {
+        "resolved_local"
+    } else {
+        "resolved_server"
+    };
+
+    mark_conflict(
+        &txn,
+        conflict,
+        resolution_status,
+    )
+    .await?;
+
+    let status = if has_open_conflict(&txn, &table, id).await? {
+        "conflict"
+    } else if has_pending(&txn, &table, &pk).await? {
+        "pending"
+    } else {
+        "synced"
+    };
+
+    set_state(
+        &txn,
+        &table,
+        id,
+        status,
+        None,
+        true,
+    )
+    .await?;
+
+    txn.commit().await.map_err(err)?;
+
+    Ok(())
+}
 
 /// Builds the request body `[{"id": 2, "patch": [{"field", "base", "new"}]}]`
 /// from all unsent changes. Fields keep the order of the sync field list.
@@ -949,6 +1056,64 @@ mod tests {
         apply_response(db, spec(), "CONFLICT", &json!({"status": "CONFLICT", "saved": [],
             "conflicts": [{"id": 5, "version": 6,
                 "conflicts": [{"field": "hammertyp", "server_value": "L"}]}]}), &sent).await.unwrap();
+    }
+
+    #[test]
+    fn explicit_resolution_keeps_local_value() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            let open = list_open(&db).await.unwrap();
+            let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
+            resolve_conflict(&db, &conflict_id, "local").await.unwrap();
+            let record = repo::get(&db, spec(), 5).await.unwrap();
+            assert_eq!(record["hammertyp"], json!("pendel"));
+            assert_eq!(rows(&db).await, vec![
+                ("abgeschlossen".into(), json!(false), json!(true)),
+                ("hammertyp".into(), json!("L"), json!("pendel")),
+            ]);
+            assert!(list_open(&db).await.unwrap().is_empty());
+            assert_eq!(record_state(&db).await.sync_status, "pending");
+            let resolved = conflicts::Entity::find_by_id(conflict_id)
+                .one(&db).await.unwrap().unwrap();
+            assert_eq!(resolved.status, "resolved_local");
+        });
+    }
+
+    #[test]
+    fn explicit_resolution_keeps_server_value() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            let open = list_open(&db).await.unwrap();
+            let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
+            resolve_conflict(&db, &conflict_id, "server").await.unwrap();
+            let record = repo::get(&db, spec(), 5).await.unwrap();
+            assert_eq!(record["hammertyp"], json!("L"));
+            assert_eq!(rows(&db).await, vec![
+                ("abgeschlossen".into(), json!(false), json!(true)),
+            ]);
+            assert!(list_open(&db).await.unwrap().is_empty());
+            assert_eq!(record_state(&db).await.sync_status, "pending");
+            let resolved = conflicts::Entity::find_by_id(conflict_id)
+                .one(&db).await.unwrap().unwrap();
+            assert_eq!(resolved.status, "resolved_server");
+        });
+    }
+
+    #[test]
+    fn explicit_resolution_rejects_invalid_choice() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            let open = list_open(&db).await.unwrap();
+            let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
+            let before = rows(&db).await;
+            assert!(resolve_conflict(&db, &conflict_id, "invalid").await.is_err());
+            assert_eq!(rows(&db).await, before);
+            assert_eq!(list_open(&db).await.unwrap().len(), 1);
+            assert_eq!(record_state(&db).await.sync_status, "conflict");
+        });
     }
 
     #[test]
