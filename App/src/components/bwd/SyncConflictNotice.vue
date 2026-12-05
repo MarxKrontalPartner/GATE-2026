@@ -1,50 +1,48 @@
 <template>
-  <v-row v-if="conflicts.length">
-    <v-col cols="12" md="12">
-      <v-alert type="warning" variant="tonal" border="start">
-        <div class="text-subtitle-1 mb-1">Konflikt beim Synchronisieren</div>
-        <div class="mb-2">
-          Diese Felder wurden auf dem Server geändert, während Sie offline gearbeitet haben.
-          Beim nächsten Speichern wird der neue Serverwert als Ausgangswert übernommen.
-        </div>
-        <v-table density="compact">
-          <thead>
-            <tr><th>Feld</th><th>Neuer Serverwert</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in conflicts" :key="row.field">
-              <td>{{ fieldLabel(row.field) }}</td>
-              <td>{{ formatValue(row.serverValue) }}</td>
-            </tr>
-          </tbody>
-        </v-table>
-      </v-alert>
-    </v-col>
-  </v-row>
+  <v-card v-if="conflicts.length || resolved.length || error" variant="outlined" class="conflict-panel">
+    <v-card-title>Konflikte lösen</v-card-title>
+    <v-card-text>
+      <v-alert v-if="error" type="error" variant="tonal" class="mb-3">{{ error }}</v-alert>
+      <v-alert v-if="disabled" type="info" variant="tonal" class="mb-3">Beenden Sie zuerst die Bearbeitung.</v-alert>
+      <p>{{ resolved.length }} von {{ total }} gelöst · {{ conflicts.length }} offen</p>
+      <v-progress-linear :model-value="total ? 100 * resolved.length / total : 0" color="primary" class="my-3" />
+      <div v-for="item in resolved" :key="item.conflictId" class="conflict-done">✓ {{ fieldLabel(item.field) }} · Gelöst</div>
+      <v-btn v-for="item in conflicts" :key="item.conflictId" block :disabled="busy" :variant="activeId === item.conflictId ? 'tonal' : 'text'" color="primary" class="conflict-item" @click="select(item.conflictId)">{{ fieldLabel(item.field) }}</v-btn>
+      <template v-if="active">
+        <v-divider class="my-4" />
+        <h3>{{ fieldLabel(active.field) }}</h3>
+        <p class="my-2">Welchen Wert möchten Sie behalten?</p>
+        <v-radio-group v-model="choice" :disabled="busy || disabled" hide-details>
+          <v-radio value="local" class="conflict-option"><template #label><div><small>Lokaler Wert</small><div class="conflict-value">{{ formatValue(active.newValue) }}</div></div></template></v-radio>
+          <v-radio value="server" class="conflict-option"><template #label><div><small>Serverwert</small><div class="conflict-value">{{ formatValue(active.serverValue) }}</div></div></template></v-radio>
+        </v-radio-group>
+        <v-btn block color="primary" :loading="busy" :disabled="!choice || disabled || busy || !!error" class="mt-3" @click="confirm">Auswahl bestätigen</v-btn>
+        <v-btn block variant="outlined" color="primary" :disabled="busy || conflicts.length < 2" class="mt-2" @click="next">Nächster Konflikt</v-btn>
+        <p class="text-caption mt-3">Die Auswahl wird lokal gespeichert. Ausstehende Änderungen werden bei der nächsten Synchronisierung übertragen.</p>
+      </template>
+      <v-alert v-else-if="resolved.length && !error" type="success" variant="tonal">Alle angezeigten Konflikte wurden lokal gelöst.</v-alert>
+      <v-btn block variant="text" :disabled="busy" @click="load">Aktualisieren</v-btn>
+    </v-card-text>
+  </v-card>
 </template>
-
 <script setup lang="ts">
-/*
-  Shows the open sync conflicts (client_sync_conflicts) of one record at the
-  bottom of its form: the conflicting fields with the new server value.
-  Read only. Saving the form makes the server value the base of these fields.
-*/
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { isTauri } from '@tauri-apps/api/core';
-import { listConflicts } from '@/services/syncService';
-
-interface FieldConflict { field: string; serverValue: unknown }
-
-const props = defineProps<{
-  /** Table of the record, e.g. "bauwerksdiagnostik_rueckprallhammer". */
-  table: string;
-  recordId: number | string | null | undefined;
-  /** Changes whenever the form loads or saves the record, to reload the conflicts. */
-  version?: unknown;
-}>();
-
-const conflicts = ref<FieldConflict[]>([]);
-
+import { listConflicts, resolveConflict } from '@/services/syncService';
+import type { SyncConflict, ConflictChoice } from '@/services/syncService';
+import './SyncConflictNotice.styles.scss';
+const props = defineProps<{table: string; recordId: number | string | null | undefined; version?: unknown; disabled?: boolean}>();
+const emit = defineEmits<{(e: 'state', fields: string[], blocked: boolean): void; (e: 'resolved', id: number): void}>();
+const conflicts = ref<SyncConflict[]>([]);
+const resolved = ref<SyncConflict[]>([]);
+const activeId = ref('');
+const choice = ref<ConflictChoice | null>(null);
+const busy = ref(false);
+const error = ref('');
+const active = computed(() => conflicts.value.find(c => c.conflictId === activeId.value));
+const total = computed(() => conflicts.value.length + resolved.value.length);
+let request = 0;
+let context = '';
 const FIELD_LABELS: Record<string, string> = {
   hammertyp: 'Hammertyp', schlagrichtung: 'Schlagrichtung',
   oberflaecheGeschliffen: 'Oberfläche geschliffen', kalibriertAm: 'Kalibriert am',
@@ -78,22 +76,38 @@ function formatValue(value: unknown): string {
   return String(value);
 }
 
+
+function select(id: string) { activeId.value = id; choice.value = null; }
+function next() { const i = conflicts.value.findIndex(c => c.conflictId === activeId.value); const item = conflicts.value[(i + 1) % conflicts.value.length]; if (item) select(item.conflictId); }
 async function load() {
+  const token = ++request;
   const id = Number(props.recordId);
-  if (!isTauri() || !Number.isSafeInteger(id) || id <= 0) {
-    conflicts.value = [];
-    return;
-  }
+  const key = `${props.table}:${id}`;
+  if (key !== context) { context = key; resolved.value = []; conflicts.value = []; select(''); }
+  error.value = '';
+  if (!isTauri() || !Number.isSafeInteger(id) || id <= 0) { conflicts.value = []; return; }
   try {
     const all = await listConflicts();
-    conflicts.value = all
-      .filter((c) => c.table === props.table && Number(c.id) === id)
-      .map((c) => ({ field: String(c.field), serverValue: c.serverValue }));
-  } catch (error) {
-    console.warn('Konflikte konnten nicht geladen werden', error);
-    conflicts.value = [];
-  }
+    if (token !== request) return;
+    conflicts.value = all.filter(c => c.table === props.table && c.id === id);
+    select(conflicts.value.find(c => c.conflictId === activeId.value)?.conflictId ?? conflicts.value[0]?.conflictId ?? '');
+  } catch (cause) { if (token === request) error.value = `Konflikte konnten nicht geladen werden: ${String(cause)}`; }
 }
-
+async function confirm() {
+  const item = active.value; const selected = choice.value;
+  if (!item || !selected || busy.value || props.disabled) return;
+  busy.value = true; error.value = '';
+  const key = context;
+  try {
+    await resolveConflict(item, selected);
+    if (key !== context) return;
+    resolved.value.push(item);
+    conflicts.value = conflicts.value.filter(c => c.conflictId !== item.conflictId);
+    emit('resolved', item.id);
+    await load();
+  } catch (cause) { if (key === context) { await load(); error.value = `Auswahl konnte nicht gespeichert werden: ${String(cause)}`; } }
+  finally { busy.value = false; }
+}
 watch(() => [props.table, props.recordId, props.version], () => void load(), { immediate: true });
+watch(() => [conflicts.value, busy.value, error.value] as const, () => emit('state', conflicts.value.map(c => c.field), busy.value || !!error.value || conflicts.value.length > 0), { immediate: true });
 </script>

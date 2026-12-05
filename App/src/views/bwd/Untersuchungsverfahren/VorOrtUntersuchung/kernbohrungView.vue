@@ -3,10 +3,10 @@
     <GateActionButton intent="quiet" :prepend-icon="mdiArrowLeft" @click="goBack">Zur Untersuchungsstelle</GateActionButton>
     <GatePageHeader title="Kernbohrung" :subtitle="`Vor-Ort-Untersuchung · ID ${currentUntersuchung.id || ''} · lokal gespeichert`">
       <template #actions>
-        <GateActionButton v-if="!editing" intent="primary" :prepend-icon="mdiPencil" @click="startEditing">Bearbeiten</GateActionButton>
+        <GateActionButton v-if="!editing" :disabled="conflictBlocked || refreshingConflict" intent="primary" :prepend-icon="mdiPencil" @click="startEditing">Bearbeiten</GateActionButton>
         <template v-else>
           <GateActionButton intent="quiet" :disabled="saving" @click="cancelEditing">Abbrechen</GateActionButton>
-          <GateActionButton intent="primary" :prepend-icon="mdiContentSaveAll" :loading="saving" :disabled="saving" @click="saveChanges">Speichern</GateActionButton>
+          <GateActionButton intent="primary" :prepend-icon="mdiContentSaveAll" :loading="saving" :disabled="saving || conflictBlocked || refreshingConflict" @click="saveChanges">Speichern</GateActionButton>
         </template>
       </template>
     </GatePageHeader>
@@ -23,12 +23,20 @@
       Mit „Abbrechen“ verwerfen Sie noch nicht gespeicherte Formulareingaben.
     </v-alert>
 
+    <v-alert v-if="conflictFields.length" type="warning" variant="tonal" class="mb-4">{{ conflictFields.length }} offene Konflikte. Bitte prüfen Sie die markierten Bereiche.</v-alert>
+    <div class="conflict-layout" :class="{ 'conflict-layout--open': conflictPanelVisible }">
     <div class="gate-kernbohrung-page__sections">
-      <InvestigationBasicsFields :draft="draft" :editing="editing" :people="people"
+      <div :class="{ 'conflict-section--marked': conflictFields.some(f => ['datum', 'zeit', 'bemerkung', 'lufttemperatur', 'luftfeuchte', 'abgeschlossen', 'projekt', 'bauwerk', 'untersuchungsstelle'].includes(f)) }">
+<InvestigationBasicsFields :draft="draft" :editing="editing" :people="people"
         :allow-personnel-edit="canEditPersonnel" :people-loading="loadingPeople"
         :people-warning="peopleWarning" show-people-refresh @refresh-people="refreshPeople" />
-      <KernbohrungDrillFields :draft="draft" :editing="editing" />
-      <KernbohrungLayers :draft="draft" :editing="editing" />
+</div>
+      <div :class="{ 'conflict-section--marked': conflictFields.some(f => ['durchmesser', 'bohrlaenge', 'neigungswinkel', 'kuehlung', 'verschlussmaterial', 'bewehrungAngeschnitten', 'kernVollstaendig'].includes(f)) }">
+<KernbohrungDrillFields :draft="draft" :editing="editing" />
+</div>
+      <div :class="{ 'conflict-section--marked': conflictFields.some(f => ['schichtaufbau'].includes(f)) }">
+<KernbohrungLayers :draft="draft" :editing="editing" />
+</div>
       <GateFormSection title="Bohrkern" description="Zuordnung, Probenanzahl und Material des gewonnenen Kerns" :icon="mdiClipboardTextOutline">
         <v-progress-linear v-if="loadingCore" color="primary" indeterminate aria-label="Bohrkern wird geladen" />
         <v-alert v-if="coreError" type="error" variant="tonal" class="gate-kernbohrung-page__core-feedback" role="alert">
@@ -80,8 +88,10 @@
         <UntersuchungsImageCard :images="Array.isArray(currentUntersuchung.bilder) ? currentUntersuchung.bilder : []"
           :enabled="editing" />
       </GateFormSection>
+    </div>
       <SyncConflictNotice table="bauwerksdiagnostik_kernbohrung" :record-id="currentUntersuchung.id"
-        :version="currentUntersuchung" />
+        :version="currentUntersuchung" :disabled="editing || saving || creatingCore || refreshingConflict"
+        @state="onConflictState" @resolved="refreshResolvedRecord" />
     </div>
 
     <div class="gate-kernbohrung-page__footer">
@@ -89,7 +99,7 @@
       <GateActionButton v-if="editing" intent="danger" :prepend-icon="mdiDelete" :disabled="saving" @click="deleteDialog = true">Untersuchung löschen</GateActionButton>
       <div class="gate-kernbohrung-page__footer-actions">
         <GateActionButton intent="quiet" :disabled="saving" @click="editing ? cancelEditing() : goBack()">{{ editing ? 'Abbrechen' : 'Zurück' }}</GateActionButton>
-        <GateActionButton v-if="editing" intent="primary" :prepend-icon="mdiContentSaveAll" :loading="saving" :disabled="saving" @click="saveChanges">Änderungen speichern</GateActionButton>
+        <GateActionButton v-if="editing" intent="primary" :prepend-icon="mdiContentSaveAll" :loading="saving" :disabled="saving || conflictBlocked || refreshingConflict" @click="saveChanges">Änderungen speichern</GateActionButton>
       </div>
     </div>
     <v-dialog v-model="deleteDialog" max-width="540">
@@ -138,6 +148,27 @@ const route = useRoute();
 const router = useRouter();
 const draft = ref<KernbohrungDraft>(toKernbohrungDraft({}));
 const editing = ref(false);
+const conflictFields = ref<string[]>([]);
+const conflictBlocked = ref(false);
+const conflictPanelVisible = ref(false);
+const refreshingConflict = ref(false);
+function onConflictState(fields: string[], blocked: boolean) {
+  conflictFields.value = fields;
+  conflictBlocked.value = blocked;
+  if (blocked || fields.length) conflictPanelVisible.value = true;
+}
+async function refreshResolvedRecord(id: number) {
+  refreshingConflict.value = true;
+  try {
+    const fresh = await getLocal<Record<string, unknown>>('Kernbohrung', id);
+    if (Number(currentUntersuchung.value.id) !== id) return;
+    store.currentUntersuchung = { ...fresh, type: 'kernbohrung' } as typeof store.currentUntersuchung;
+    draft.value = toKernbohrungDraft(fresh);
+  } catch (cause) {
+    error.value = getErrorMessage(cause, 'Bitte Untersuchung erneut öffnen.');
+    conflictBlocked.value = true;
+  } finally { refreshingConflict.value = false; }
+}
 const saving = ref(false);
 const deleting = ref(false);
 const deleteDialog = ref(false);
@@ -204,6 +235,7 @@ watch(() => currentUntersuchung.value, async record => {
 
 
 function startEditing() {
+  if (conflictBlocked.value || refreshingConflict.value) return;
   draft.value = toKernbohrungDraft(currentUntersuchung.value);
   coreBackup.value = core.value ? JSON.parse(JSON.stringify(core.value)) as Bohrkern : null;
   error.value = ''; success.value = '';
@@ -229,7 +261,7 @@ function goBack() {
   }
 }
 async function saveChanges() {
-  if (!editing.value || saving.value) return;
+  if (!editing.value || saving.value || conflictBlocked.value || refreshingConflict.value) return;
   error.value = ''; success.value = '';
   const message = validateKernbohrungDraft(draft.value);
   if (message) { error.value = message; return; }
@@ -304,7 +336,7 @@ async function syncParentInvestigation() {
   } finally { syncingCoreParent.value = false; }
 }
 async function createCore() {
-  if (!editing.value || creatingCore.value || saving.value) return;
+  if (!editing.value || creatingCore.value || saving.value || conflictBlocked.value || refreshingConflict.value) return;
   const investigationId = Number(currentUntersuchung.value.id);
   const status = coreCreationState(investigationId);
   if (status !== 'ready') {

@@ -1,0 +1,9 @@
+ .conflict-panel { min-width: 0; align-self: start; }
+.conflict-panel .conflict-item { min-height: 48px; justify-content: flex-start; margin-bottom: 8px; text-transform: none; }
+.conflict-panel .conflict-option { border: 1px solid rgba(var(--v-theme-on-surface), .25); border-radius: 6px; padding: 8px; margin: 4px 0; min-height: 56px; }
+.conflict-panel .conflict-value { white-space: pre-wrap; overflow-wrap: anywhere; }
+.conflict-panel .conflict-done { padding: 8px; }
+.conflict-panel .v-btn { min-height: 48px; }
+.conflict-layout { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; align-items: start; }
+@media (min-width: 1000px) { .conflict-layout--open { grid-template-columns: minmax(0, 1fr) minmax(280px, 320px); } }
+.conflict-section--marked { outline: 2px solid #a12643; border-radius: 8px; }
