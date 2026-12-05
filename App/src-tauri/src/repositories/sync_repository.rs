@@ -340,6 +340,13 @@ pub async fn resolve_conflict(
         .ok_or("Unsupported domain table")?;
 
     let spec = domain_service::resource(resource)?;
+    // Prevent an outdated conflict from overwriting newer local edits.
+    let current_record = crate::repositories::domain_repository::get(&txn, spec, id).await?;
+    let current_value = current_record.get(&field)
+        .ok_or("Conflict field not found in local record")?;
+    if !same_value(current_value, &conflict.new_value) {
+        return Err("Local value has changed since the conflict was detected. Synchronize again before resolving this conflict.".into());
+    }
 
     let selected_value = if choice == "local" {
         conflict.new_value.clone()
@@ -1098,6 +1105,33 @@ mod tests {
             let resolved = conflicts::Entity::find_by_id(conflict_id)
                 .one(&db).await.unwrap().unwrap();
             assert_eq!(resolved.status, "resolved_server");
+        });
+    }
+
+    #[test]
+    fn explicit_resolution_rejects_newer_local_edit() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed(&db).await;
+            edit(&db, json!({"bemerkung": "First edit"})).await;
+            let sent = take_pending(&db, TABLE).await.unwrap();
+            edit(&db, json!({"bemerkung": "Newer edit"})).await;
+            apply_response(&db, spec(), "CONFLICT", &json!({
+                "status": "CONFLICT", "saved": [],
+                "conflicts": [{"id": 5, "version": 6,
+                    "conflicts": [{"field": "bemerkung", "server_value": "Server edit"}]}]
+            }), &sent).await.unwrap();
+            let open = list_open(&db).await.unwrap();
+            let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
+            let before = rows(&db).await;
+            for choice in ["local", "server"] {
+                let error = resolve_conflict(&db, &conflict_id, choice).await.unwrap_err();
+                assert!(error.contains("Local value has changed"));
+            }
+            assert_eq!(repo::get(&db, spec(), 5).await.unwrap()["bemerkung"], json!("Newer edit"));
+            assert_eq!(rows(&db).await, before);
+            assert_eq!(list_open(&db).await.unwrap(), open);
+            assert_eq!(record_state(&db).await.sync_status, "conflict");
         });
     }
 

@@ -437,7 +437,7 @@ pub async fn list(db: &DatabaseConnection, spec: DomainResource,
     Ok(rows)
 }
 
-pub async fn get(db: &DatabaseConnection, spec: DomainResource, id: i64)
+pub async fn get<C: ConnectionTrait>(db: &C, spec: DomainResource, id: i64)
     -> Result<Value, String> {
     let mut row = with_domain!(spec.table, find_one, db, id)?
         .ok_or_else(|| format!("Record {id} not found"))?;
