@@ -23,20 +23,21 @@
       Mit „Abbrechen“ verwerfen Sie noch nicht gespeicherte Formulareingaben.
     </v-alert>
 
-    <v-alert v-if="conflictFields.length" type="warning" variant="tonal" class="mb-4">{{ conflictFields.length }} offene Konflikte. Bitte prüfen Sie die markierten Bereiche.</v-alert>
+    <v-alert v-if="conflictFields.length" type="warning" variant="tonal" class="mb-4">{{ conflictFields.length }} offene Konflikte. Bitte prüfen Sie die markierten Felder und Bereiche.</v-alert>
     <div class="conflict-layout" :class="{ 'conflict-layout--open': conflictPanelVisible }">
     <div class="gate-kernbohrung-page__sections">
       <div :class="{ 'conflict-section--marked': conflictFields.some(f => ['datum', 'zeit', 'bemerkung', 'lufttemperatur', 'luftfeuchte', 'abgeschlossen', 'projekt', 'bauwerk', 'untersuchungsstelle'].includes(f)) }">
-<InvestigationBasicsFields :draft="draft" :editing="editing" :people="people"
+<InvestigationBasicsFields :conflict-status="conflictStatus" :draft="draft" :editing="editing" :people="people"
         :allow-personnel-edit="canEditPersonnel" :people-loading="loadingPeople"
         :people-warning="peopleWarning" show-people-refresh @refresh-people="refreshPeople" />
 </div>
       <div :class="{ 'conflict-section--marked': conflictFields.some(f => ['durchmesser', 'bohrlaenge', 'neigungswinkel', 'kuehlung', 'verschlussmaterial', 'bewehrungAngeschnitten', 'kernVollstaendig'].includes(f)) }">
-<KernbohrungDrillFields :draft="draft" :editing="editing" />
+<KernbohrungDrillFields :conflict-status="conflictStatus" :draft="draft" :editing="editing" />
 </div>
       <div :class="{ 'conflict-section--marked': conflictFields.some(f => ['schichtaufbau'].includes(f)) }">
-<KernbohrungLayers :draft="draft" :editing="editing" />
+<KernbohrungLayers :conflict-status="conflictStatus" :draft="draft" :editing="editing" />
 </div>
+      <div :class="conflictStatus?.bohrkern ? (conflictStatus.bohrkern.resolved ? 'conflict-field--resolved' : 'conflict-field--open') : undefined"><div v-if="conflictStatus?.bohrkern" class="conflict-field-caption" role="status">Konflikt {{ conflictStatus.bohrkern.number }} · {{ conflictStatus.bohrkern.resolved ? 'Gelöst' : 'Offen' }}</div>
       <GateFormSection title="Bohrkern" description="Zuordnung, Probenanzahl und Material des gewonnenen Kerns" :icon="mdiClipboardTextOutline">
         <v-progress-linear v-if="loadingCore" color="primary" indeterminate aria-label="Bohrkern wird geladen" />
         <v-alert v-if="coreError" type="error" variant="tonal" class="gate-kernbohrung-page__core-feedback" role="alert">
@@ -84,6 +85,7 @@
           </template>
         </template>
       </GateFormSection>
+      </div>
       <GateFormSection title="Bilder" description="Fotos der Kernbohrung hinzufügen und lokal speichern – auch ohne Serververbindung" :icon="mdiImage">
         <UntersuchungsImageCard :images="Array.isArray(currentUntersuchung.bilder) ? currentUntersuchung.bilder : []"
           :enabled="editing" />
@@ -91,7 +93,7 @@
     </div>
       <SyncConflictNotice table="bauwerksdiagnostik_kernbohrung" :record-id="currentUntersuchung.id"
         :version="currentUntersuchung" :disabled="editing || saving || creatingCore || refreshingConflict"
-        @state="onConflictState" @resolved="refreshResolvedRecord" />
+        @field-status="conflictStatus = $event" @state="onConflictState" @resolved="refreshResolvedRecord" />
     </div>
 
     <div class="gate-kernbohrung-page__footer">
@@ -148,6 +150,7 @@ const route = useRoute();
 const router = useRouter();
 const draft = ref<KernbohrungDraft>(toKernbohrungDraft({}));
 const editing = ref(false);
+const conflictStatus = ref<Record<string, { number: number; resolved: boolean }>>({});
 const conflictFields = ref<string[]>([]);
 const conflictBlocked = ref(false);
 const conflictPanelVisible = ref(false);

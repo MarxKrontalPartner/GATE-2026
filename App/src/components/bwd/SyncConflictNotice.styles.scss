@@ -7,3 +7,7 @@
 .conflict-layout { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; align-items: start; }
 @media (min-width: 1000px) { .conflict-layout--open { grid-template-columns: minmax(0, 1fr) minmax(280px, 320px); } }
 .conflict-section--marked { outline: 2px solid #a12643; border-radius: 8px; }
+
+.conflict-panel .conflict-option:has(.v-selection-control--dirty) { border-color: rgb(var(--v-theme-primary)); background: rgba(var(--v-theme-primary), .08); }
+.conflict-panel .conflict-done { color: rgb(var(--v-theme-success)); }
+.conflict-panel .conflict-item .v-btn__content { white-space: normal; text-align: left; }
