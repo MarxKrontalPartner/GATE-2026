@@ -1,13 +1,13 @@
 <template>
   <v-card v-if="conflicts.length || resolved.length || error" variant="outlined" class="conflict-panel">
-    <v-card-title>Konflikte lösen</v-card-title>
+    <v-card-title class="conflict-panel-title">Konflikte lösen</v-card-title>
     <v-card-text>
       <v-alert v-if="error" type="error" variant="tonal" class="mb-3">{{ error }}</v-alert>
       <v-alert v-if="disabled" type="info" variant="tonal" class="mb-3">Beenden Sie zuerst die Bearbeitung.</v-alert>
-      <p>{{ resolved.length }} von {{ total }} gelöst · {{ conflicts.length }} offen</p>
-      <v-progress-linear :model-value="total ? 100 * resolved.length / total : 0" color="primary" class="my-3" />
+      <p class="conflict-progress-label">{{ resolved.length }} von {{ total }} gelöst · {{ conflicts.length }} offen</p>
+      <v-progress-linear :model-value="total ? 100 * resolved.length / total : 0" color="primary" height="8" rounded class="my-3" />
       <div v-for="item in resolved" :key="item.conflictId" class="conflict-done">✓ {{ numberOf(item.conflictId) }}. {{ fieldLabel(item.field) }} · Gelöst</div>
-      <v-btn v-for="item in conflicts" :key="item.conflictId" block :disabled="busy" :variant="activeId === item.conflictId ? 'tonal' : 'text'" color="primary" class="conflict-item" @click="select(item.conflictId)">{{ numberOf(item.conflictId) }}. {{ fieldLabel(item.field) }}</v-btn>
+      <v-btn v-for="item in conflicts" :key="item.conflictId" block :disabled="busy" :variant="activeId === item.conflictId ? 'tonal' : 'text'" color="primary" class="conflict-item" :class="{ 'conflict-item--active': activeId === item.conflictId }" :aria-pressed="activeId === item.conflictId" @click="select(item.conflictId)">{{ numberOf(item.conflictId) }}. {{ fieldLabel(item.field) }} · Offen</v-btn>
       <template v-if="active">
         <v-divider class="my-4" />
         <p class="text-caption">Konflikt {{ numberOf(active.conflictId) }}</p>

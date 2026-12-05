@@ -3,6 +3,7 @@
     <GateActionButton intent="quiet" :prepend-icon="mdiArrowLeft" @click="goBack">Zur Untersuchungsstelle</GateActionButton>
     <GatePageHeader title="Kernbohrung" :subtitle="`Vor-Ort-Untersuchung · ID ${currentUntersuchung.id || ''} · lokal gespeichert`">
       <template #actions>
+        <v-chip v-if="conflictFields.length" color="error" variant="tonal" size="large">{{ conflictFields.length }} offene Konflikte</v-chip>
         <GateActionButton v-if="!editing" :disabled="conflictBlocked || refreshingConflict" intent="primary" :prepend-icon="mdiPencil" @click="startEditing">Bearbeiten</GateActionButton>
         <template v-else>
           <GateActionButton intent="quiet" :disabled="saving" @click="cancelEditing">Abbrechen</GateActionButton>
