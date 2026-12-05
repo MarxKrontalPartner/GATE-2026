@@ -5,7 +5,7 @@
 //! 2. PATCH `body` to `<API_BASE_URL>/<endpoint>` (200, 409 and 404 are expected answers)
 //! 3. `sync_apply` with the response `status` and body, or status "FAILED"
 //!    when no usable answer came back, plus the `sent` request body
-//! 4. `sync_list_conflicts` lists stored conflicts (nothing changes them yet)
+//! 4. `sync_list_conflicts` lists stored conflicts
 use sea_orm::TransactionTrait;
 use serde_json::{json, Value};
 use tauri::State;
@@ -72,11 +72,13 @@ pub async fn sync_resolve_conflict(
     db: State<'_, ClientDb>,
     conflict_id: String,
     choice: String,
+    expected: Value,
 ) -> Result<(), String> {
     sync::resolve_conflict(
         &db.0,
         &conflict_id,
         &choice,
+        &expected,
     )
     .await
 }

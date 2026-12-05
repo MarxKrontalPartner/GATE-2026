@@ -72,7 +72,7 @@ async function syncCreates(resource: string, headers: Record<string, string>): P
   return localIds.length;
 }
 
-export async function syncResource(resource: string, headers: Record<string, string> = {}): Promise<SyncResult> {
+async function syncResourceInternal(resource: string, headers: Record<string, string> = {}): Promise<SyncResult> {
   const result: SyncResult = { resource, created: 0, sent: 0, saved: 0, conflicts: 0, failed: false };
   if (!isTauri()) return result;
   // 1. Records created offline, so later changes refer to their server ids.
@@ -115,23 +115,35 @@ export async function syncResource(resource: string, headers: Record<string, str
   return result;
 }
 
+// Serialize synchronization and conflict resolution in this frontend instance.
+let operationTail: Promise<void> = Promise.resolve();
+function enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = operationTail.then(operation);
+  operationTail = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+export function syncResource(resource: string, headers: Record<string, string> = {}): Promise<SyncResult> {
+  return enqueueOperation(() => syncResourceInternal(resource, headers));
+}
+
 let running: Promise<SyncResult[]> | null = null;
 
 /** Sends all pending changes. Concurrent calls share one run. */
 export function syncAll(headers: Record<string, string> = {}): Promise<SyncResult[]> {
-  running ??= (async () => {
+  running ??= enqueueOperation(async () => {
     try {
       const results: SyncResult[] = [];
-      for (const resource of SYNCED_RESOURCES) results.push(await syncResource(resource, headers));
+      for (const resource of SYNCED_RESOURCES) results.push(await syncResourceInternal(resource, headers));
       return results;
     } finally {
       running = null;
     }
-  })();
+  });
   return running;
 }
 
-/** Stored conflicts (read only; nothing changes them yet). */
+/** Stored unresolved field conflicts. */
 export interface SyncConflict {
     conflictId: string;
     table: string;
@@ -149,11 +161,19 @@ export const listConflicts = () =>
     invoke<SyncConflict[]>('sync_list_conflicts');
 
 export const resolveConflict = (
-    conflictId: string,
+    conflict: SyncConflict,
     choice: ConflictChoice
 ): Promise<void> => {
-    return invoke<void>('sync_resolve_conflict', {
+    const conflictId = conflict.conflictId;
+    // Capture the displayed snapshot before waiting for any ongoing sync.
+    const expected = JSON.parse(JSON.stringify({
+        serverValue: conflict.serverValue,
+        newValue: conflict.newValue,
+        serverVersion: conflict.serverVersion,
+    }));
+    return enqueueOperation(() => invoke<void>('sync_resolve_conflict', {
         conflictId,
         choice,
-    });
+        expected,
+    }));
 };

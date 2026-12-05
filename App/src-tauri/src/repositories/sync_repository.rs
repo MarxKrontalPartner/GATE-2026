@@ -304,6 +304,7 @@ pub async fn resolve_conflict(
     db: &DatabaseConnection,
     conflict_id: &str,
     choice: &str,
+    expected: &Value,
 ) -> Result<(), String> {
     if !matches!(choice, "local" | "server") {
         return Err("Invalid conflict resolution choice".into());
@@ -321,6 +322,15 @@ pub async fn resolve_conflict(
 
     if conflict.status != "unresolved" {
         return Err("Conflict has already been resolved".into());
+    }
+
+    // Compare the values actually presented to the user with the stored conflict.
+    let version = json!(conflict.server_revision.as_deref().and_then(|v| v.parse::<i64>().ok()));
+    if !expected.get("serverValue").is_some_and(|v| same_value(v, &conflict.server_value))
+        || !expected.get("newValue").is_some_and(|v| same_value(v, &conflict.new_value))
+        || !expected.get("serverVersion").is_some_and(|v| same_value(v, &version))
+    {
+        return Err("Conflict values have changed. Reload the conflict before resolving it.".into());
     }
 
     let table = conflict.entity_table.clone();
@@ -683,7 +693,7 @@ pub async fn apply_creates(db: &DatabaseConnection, spec: DomainResource, local_
 // --------------------------------------------------------------- conflicts
 
 /// Unresolved conflicts, one entry per field, newest first
-/// (read only; nothing changes them yet).
+/// for presentation in the conflict resolution UI.
 pub async fn list_open<C: ConnectionTrait>(c: &C) -> Result<Vec<Value>, String> {
     Ok(conflicts::Entity::find()
         .filter(conflicts::Column::Status.eq("unresolved"))
@@ -1072,7 +1082,7 @@ mod tests {
             conflict_on_hammertyp(&db).await;
             let open = list_open(&db).await.unwrap();
             let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
-            resolve_conflict(&db, &conflict_id, "local").await.unwrap();
+            resolve_conflict(&db, &conflict_id, "local", &open[0]).await.unwrap();
             let record = repo::get(&db, spec(), 5).await.unwrap();
             assert_eq!(record["hammertyp"], json!("pendel"));
             assert_eq!(rows(&db).await, vec![
@@ -1094,7 +1104,7 @@ mod tests {
             conflict_on_hammertyp(&db).await;
             let open = list_open(&db).await.unwrap();
             let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
-            resolve_conflict(&db, &conflict_id, "server").await.unwrap();
+            resolve_conflict(&db, &conflict_id, "server", &open[0]).await.unwrap();
             let record = repo::get(&db, spec(), 5).await.unwrap();
             assert_eq!(record["hammertyp"], json!("L"));
             assert_eq!(rows(&db).await, vec![
@@ -1125,13 +1135,41 @@ mod tests {
             let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
             let before = rows(&db).await;
             for choice in ["local", "server"] {
-                let error = resolve_conflict(&db, &conflict_id, choice).await.unwrap_err();
+                let error = resolve_conflict(&db, &conflict_id, choice, &open[0]).await.unwrap_err();
                 assert!(error.contains("Local value has changed"));
             }
             assert_eq!(repo::get(&db, spec(), 5).await.unwrap()["bemerkung"], json!("Newer edit"));
             assert_eq!(rows(&db).await, before);
             assert_eq!(list_open(&db).await.unwrap(), open);
             assert_eq!(record_state(&db).await.sync_status, "conflict");
+        });
+    }
+
+    #[test]
+    fn explicit_resolution_rejects_outdated_snapshot() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            let open = list_open(&db).await.unwrap();
+            let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
+            let sent = take_pending(&db, TABLE).await.unwrap();
+            apply_response(&db, spec(), "CONFLICT", &json!({
+                "status": "CONFLICT", "saved": [],
+                "conflicts": [{"id": 5, "version": 7,
+                    "conflicts": [{"field": "hammertyp", "server_value": "N"}]}]
+            }), &sent).await.unwrap();
+            let latest = list_open(&db).await.unwrap();
+            assert_eq!(latest[0]["conflictId"], open[0]["conflictId"]);
+            let before = rows(&db).await;
+            for choice in ["local", "server"] {
+                let error = resolve_conflict(&db, &conflict_id, choice, &open[0]).await.unwrap_err();
+                assert!(error.contains("Conflict values have changed"));
+            }
+            assert_eq!(rows(&db).await, before);
+            assert_eq!(list_open(&db).await.unwrap(), latest);
+            assert_eq!(repo::get(&db, spec(), 5).await.unwrap()["hammertyp"], json!("pendel"));
+            resolve_conflict(&db, &conflict_id, "server", &latest[0]).await.unwrap();
+            assert_eq!(repo::get(&db, spec(), 5).await.unwrap()["hammertyp"], json!("N"));
         });
     }
 
@@ -1143,7 +1181,7 @@ mod tests {
             let open = list_open(&db).await.unwrap();
             let conflict_id = open[0]["conflictId"].as_str().unwrap().to_string();
             let before = rows(&db).await;
-            assert!(resolve_conflict(&db, &conflict_id, "invalid").await.is_err());
+            assert!(resolve_conflict(&db, &conflict_id, "invalid", &open[0]).await.is_err());
             assert_eq!(rows(&db).await, before);
             assert_eq!(list_open(&db).await.unwrap().len(), 1);
             assert_eq!(record_state(&db).await.sync_status, "conflict");
