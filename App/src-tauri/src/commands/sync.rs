@@ -5,7 +5,8 @@
 //! 2. PATCH `body` to `<API_BASE_URL>/<endpoint>` (200, 409 and 404 are expected answers)
 //! 3. `sync_apply` with the response `status` and body, or status "FAILED"
 //!    when no usable answer came back, plus the `sent` request body
-//! 4. `sync_list_conflicts` lists stored conflicts (nothing changes them yet)
+//! 4. `sync_list_conflicts` lists open conflicts, `sync_resolve_conflict` takes the
+//!    server value as base of one conflicting field (conflict button)
 use sea_orm::TransactionTrait;
 use serde_json::{json, Value};
 use tauri::State;
@@ -25,10 +26,12 @@ fn synced_resource(resource: &str) -> Result<(DomainResource, SyncSpec), String>
 
 /// Merges the pending local edits into the request body and marks them as sending.
 #[tauri::command]
-pub async fn sync_take_pending(db: State<'_, ClientDb>, resource: String) -> Result<Value, String> {
+/// `id`: only this record (online save of a record with unsynced edits); all when omitted.
+pub async fn sync_take_pending(db: State<'_, ClientDb>, resource: String, id: Option<i64>)
+    -> Result<Value, String> {
     let (spec, sync_spec) = synced_resource(&resource)?;
     let txn = db.0.begin().await.map_err(|e| e.to_string())?;
-    let body = sync::take_pending(&txn, spec.table).await?;
+    let body = sync::take_pending_for(&txn, spec.table, id).await?;
     txn.commit().await.map_err(|e| e.to_string())?;
     Ok(json!({ "endpoint": sync_spec.endpoint, "body": body }))
 }
@@ -61,6 +64,24 @@ pub async fn sync_apply_creates(db: State<'_, ClientDb>, resource: String, local
     status: String, created: Vec<Value>, error: Option<String>) -> Result<(), String> {
     let (spec, _) = synced_resource(&resource)?;
     sync::apply_creates(&db.0, spec, &local_ids, &status, &created, error).await
+}
+
+/// True when the record has offline work the server does not have yet: unsent
+/// field changes, an open conflict, or it was created offline.
+#[tauri::command]
+pub async fn sync_has_unsynced(db: State<'_, ClientDb>, resource: String, id: i64) -> Result<bool, String> {
+    let (spec, _) = synced_resource(&resource)?;
+    sync::has_unsynced(&db.0, spec.table, id).await
+}
+
+/// Conflict button: takes the stored server value as base of the field's change.
+/// Returns false when the conflict was already handled.
+#[tauri::command]
+pub async fn sync_resolve_conflict(db: State<'_, ClientDb>, conflict_id: String) -> Result<bool, String> {
+    let txn = db.0.begin().await.map_err(|e| e.to_string())?;
+    let done = sync::resolve_conflict(&txn, &conflict_id).await?;
+    txn.commit().await.map_err(|e| e.to_string())?;
+    Ok(done)
 }
 
 #[tauri::command]

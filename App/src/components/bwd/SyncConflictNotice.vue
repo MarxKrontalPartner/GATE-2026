@@ -5,16 +5,25 @@
         <div class="text-subtitle-1 mb-1">Konflikt beim Synchronisieren</div>
         <div class="mb-2">
           Diese Felder wurden auf dem Server geändert, während Sie offline gearbeitet haben.
-          Beim nächsten Speichern wird der neue Serverwert als Ausgangswert übernommen.
+          Mit „Serverwert als Basis übernehmen“ wird Ihr Wert beim nächsten Synchronisieren
+          gegen den neuen Serverwert gespeichert. Möchten Sie den Serverwert behalten, tragen
+          Sie ihn zuerst ins Feld ein und speichern.
         </div>
         <v-table density="compact">
           <thead>
-            <tr><th>Feld</th><th>Neuer Serverwert</th></tr>
+            <tr><th>Feld</th><th>Neuer Serverwert</th><th>Ihr Wert</th><th></th></tr>
           </thead>
           <tbody>
-            <tr v-for="row in conflicts" :key="row.field">
+            <tr v-for="row in conflicts" :key="row.conflictId">
               <td>{{ fieldLabel(row.field) }}</td>
               <td>{{ formatValue(row.serverValue) }}</td>
+              <td>{{ formatValue(row.newValue) }}</td>
+              <td class="text-right">
+                <v-btn size="small" variant="flat" color="warning" :loading="busy === row.conflictId"
+                  :disabled="busy !== null" @click="takeServerBase(row.conflictId)">
+                  Serverwert als Basis übernehmen
+                </v-btn>
+              </td>
             </tr>
           </tbody>
         </v-table>
@@ -26,14 +35,15 @@
 <script setup lang="ts">
 /*
   Shows the open sync conflicts (client_sync_conflicts) of one record at the
-  bottom of its form: the conflicting fields with the new server value.
-  Read only. Saving the form makes the server value the base of these fields.
+  bottom of its form: the conflicting fields with the new server value and the
+  local value. Only the button moves a field's base to the server value
+  (sync_resolve_conflict); saving the form does not.
 */
 import { ref, watch } from 'vue';
 import { isTauri } from '@tauri-apps/api/core';
-import { listConflicts } from '@/services/syncService';
+import { listConflicts, resolveConflict } from '@/services/syncService';
 
-interface FieldConflict { field: string; serverValue: unknown }
+interface FieldConflict { conflictId: string; field: string; serverValue: unknown; newValue: unknown }
 
 const props = defineProps<{
   /** Table of the record, e.g. "bauwerksdiagnostik_rueckprallhammer". */
@@ -43,7 +53,10 @@ const props = defineProps<{
   version?: unknown;
 }>();
 
+const emit = defineEmits<{ (e: 'resolved'): void }>();
+
 const conflicts = ref<FieldConflict[]>([]);
+const busy = ref<string | null>(null);
 
 const FIELD_LABELS: Record<string, string> = {
   hammertyp: 'Hammertyp', schlagrichtung: 'Schlagrichtung',
@@ -52,6 +65,7 @@ const FIELD_LABELS: Record<string, string> = {
   datum: 'Datum', zeit: 'Zeit', bemerkung: 'Bemerkung',
   lufttemperatur: 'Lufttemperatur', luftfeuchte: 'Luftfeuchte', abgeschlossen: 'Abgeschlossen',
   untersuchungsstelle: 'Untersuchungsstelle', projekt: 'Projekt', bauwerk: 'Bauwerk',
+  is_deleted: 'Gelöscht',
   // Kernbohrung
   durchmesser: 'Durchmesser', bohrlaenge: 'Bohrlänge', neigungswinkel: 'Neigungswinkel',
   kuehlung: 'Kühlung', verschlussmaterial: 'Verschlussmaterial', bohrkern: 'Bohrkern',
@@ -88,10 +102,26 @@ async function load() {
     const all = await listConflicts() as Array<Record<string, unknown>>;
     conflicts.value = all
       .filter((c) => c.table === props.table && Number(c.id) === id)
-      .map((c) => ({ field: String(c.field), serverValue: c.serverValue }));
+      .map((c) => ({
+        conflictId: String(c.conflictId), field: String(c.field),
+        serverValue: c.serverValue, newValue: c.newValue,
+      }));
   } catch (error) {
     console.warn('Konflikte konnten nicht geladen werden', error);
     conflicts.value = [];
+  }
+}
+
+async function takeServerBase(conflictId: string) {
+  busy.value = conflictId;
+  try {
+    await resolveConflict(conflictId);
+    emit('resolved');
+  } catch (error) {
+    console.warn('Konflikt konnte nicht aufgelöst werden', error);
+  } finally {
+    busy.value = null;
+    await load();
   }
 }
 

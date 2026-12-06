@@ -62,7 +62,19 @@ export async function syncResource(resource: string, headers: Record<string, str
   const created = await syncCreates(resource, headers);
   if (created < 0) result.failed = true; else result.created = created;
   // 2. Changes of existing records.
-  const { endpoint, body } = await invoke<{ endpoint: string; body: unknown[] }>('sync_take_pending', { resource });
+  const patches = await sendPatches(resource, headers);
+  return { ...result, ...patches, failed: result.failed || patches.failed };
+}
+
+/**
+ * Sends the field changes of one type (or of one record, when `id` is set)
+ * through PATCH <type>/sync/ and stores the answer.
+ */
+async function sendPatches(resource: string, headers: Record<string, string>, id?: number)
+  : Promise<Pick<SyncResult, 'sent' | 'saved' | 'conflicts' | 'failed'>> {
+  const result = { sent: 0, saved: 0, conflicts: 0, failed: false };
+  const { endpoint, body } = await invoke<{ endpoint: string; body: unknown[] }>(
+    'sync_take_pending', { resource, id: id ?? null });
   result.sent = body.length;
   if (!body.length) return result;
 
@@ -92,6 +104,24 @@ export async function syncResource(resource: string, headers: Record<string, str
   return result;
 }
 
+/** True when the record has offline work the server does not have yet
+ *  (unsent field changes, an open conflict, or it was created offline). */
+export async function hasUnsynced(resource: string, id: number): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('sync_has_unsynced', { resource, id });
+}
+
+/**
+ * Sends the unsynced field changes of ONE existing record through /sync/
+ * (online save of a record that still has offline edits). Records created
+ * offline (id < 0) are not sent here; they go with the next "Synchronisieren".
+ */
+export async function syncRecord(resource: string, id: number, headers: Record<string, string> = {})
+  : Promise<Pick<SyncResult, 'sent' | 'saved' | 'conflicts' | 'failed'>> {
+  if (!isTauri() || id <= 0) return { sent: 0, saved: 0, conflicts: 0, failed: false };
+  return sendPatches(resource, headers, id);
+}
+
 let running: Promise<SyncResult[]> | null = null;
 
 /** Sends all pending changes. Concurrent calls share one run. */
@@ -108,5 +138,12 @@ export function syncAll(headers: Record<string, string> = {}): Promise<SyncResul
   return running;
 }
 
-/** Stored conflicts (read only; nothing changes them yet). */
+/** Open conflicts (client_sync_conflicts with status "unresolved"). */
 export const listConflicts = () => invoke<unknown[]>('sync_list_conflicts');
+
+/**
+ * Conflict button: the stored server value becomes the base of the field's change,
+ * so the next sync saves the local value. False when the conflict was already handled.
+ */
+export const resolveConflict = (conflictId: string) =>
+  invoke<boolean>('sync_resolve_conflict', { conflictId });

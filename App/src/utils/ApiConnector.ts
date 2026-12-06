@@ -1,4 +1,4 @@
-import { listLocal, getLocal, createLocal, updateLocal, deleteLocal, saveLocalMedia, localMediaBlobUrl, localMode, mirrorLocal, importLocal, attachLocalMedia } from '@/repositories/localDomainRepository';
+import { listLocal, getLocal, createLocal, updateLocal, deleteLocal, softDeleteLocal, saveLocalMedia, localMediaBlobUrl, localMode, mirrorLocal, importLocal, attachLocalMedia } from '@/repositories/localDomainRepository';
 import { getAllKnownMethods } from '@/utils/UntersuchungsverfahrenRegistry';
 import { API_BASE_URL } from '@/config/apiBase';
 import {
@@ -21,6 +21,8 @@ import {
   PROJEKTE_ENDPOINT,
 } from '@/config/endpoints';
 import { getMethodApiName } from '@/utils/UntersuchungsverfahrenRegistry';
+import { hasUnsynced, syncRecord } from '@/services/syncService';
+import { useFeedbackStore } from '@/store/FeedbackStore';
 
 const DIAGNOSTIK_SUBPATH = 'bwd';
 
@@ -60,9 +62,54 @@ async function writeLocal(resource: string, operation: 'create' | 'update' | 'de
   if (!localMode()) return false;
   if (await isServerOnline()) return false;
   // Offline: existing records can be changed, new records created (status "new",
-  // temporary negative id, sent with the next "Synchronisieren").
-  if ((operation === 'update' || operation === 'create') && isOfflineEditable(resource)) return true;
+  // temporary negative id) and records deleted (soft delete, is_deleted = true).
+  // All of it is sent with the next "Synchronisieren".
+  if (isOfflineEditable(resource)) return true;
   throw new OfflineWriteError(resource, operation);
+}
+
+/**
+ * Form opened while online: if the record has no unsynced offline work, load
+ * its current server version into the app database first, so the form shows
+ * what others have saved or synced meanwhile. Records with unsynced edits,
+ * open conflicts or created offline keep their local version. Any failure
+ * (offline, 404, …) silently falls back to the local copy.
+ */
+async function refreshFromServer(utype: string, id: number): Promise<void> {
+  const type = getMethodApiName(utype);
+  if (!localMode() || !isOfflineEditable(type) || !(id > 0)) return;
+  try {
+    if (!(await isServerOnline())) return;
+    if (await hasUnsynced(type, id)) return;
+    const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/`);
+    url.searchParams.append('Untersuchung', type);
+    const response = await fetch(url.toString(), { headers: await apiConnector.makeHeaders() });
+    if (response.ok) await mirrorLocal(type, [await response.json()], false);
+  } catch (e) {
+    console.warn(`${type} ${id}: Serverstand nicht geladen, lokale Kopie wird angezeigt`, e);
+  }
+}
+
+/**
+ * Online save of a record that still has unsynced offline work: the form is
+ * saved locally (each changed field gets its base value) and then sent at once
+ * through PATCH <type>/sync/, so it gets the per-field conflict check instead of
+ * overwriting the server. Returns null when the normal online save applies.
+ * Records created offline (id < 0) stay local until the next "Synchronisieren".
+ */
+async function saveThroughSync(utype: string, id: number, data: object): Promise<any | null> {
+  const type = getMethodApiName(utype);
+  if (!localMode() || !isOfflineEditable(type)) return null;
+  if (!(await hasUnsynced(type, id))) return null;
+  await updateLocal(type, id, data);
+  const result = await syncRecord(type, id);
+  if (result.conflicts) {
+    useFeedbackStore().addWarning(
+      'Konflikt: Felder wurden auf dem Server geändert. Ihre Werte bleiben lokal gespeichert. Prüfen Sie die Felder unten im Formular und übernehmen Sie dort den Serverwert als Basis.');
+  } else if (result.failed) {
+    useFeedbackStore().addWarning('Lokal gespeichert. Die Übertragung zum Server folgt beim nächsten Synchronisieren.');
+  }
+  return getLocal(type, id);
 }
 
 /** Saves a record returned by an online save into the app database (desktop app only). */
@@ -524,7 +571,7 @@ class ApiConnector {
     resource: string,
     id: number,
   ): Promise<void> {
-    if (await writeLocal(resource, 'delete')) return deleteLocal(resource, id);
+    if (await writeLocal(resource, 'delete')) return softDeleteLocal(resource, id);
     const response = await fetch(
       `${API_BASE_URL}/${subpath}/${resource}/${id}/`,
       {
@@ -541,7 +588,7 @@ class ApiConnector {
     await mirrorDelete(resource, id);
   }
   async deleteResource(resource: string, id: number): Promise<void> {
-    if (await writeLocal(resource, 'delete')) return deleteLocal(resource, id);
+    if (await writeLocal(resource, 'delete')) return softDeleteLocal(resource, id);
     const response = await fetch(
       `${API_BASE_URL}/${ASSETVERWALTUNG_SUBPATH}/${resource.toLowerCase()}/${id}/`,
       {
@@ -813,6 +860,8 @@ class ApiConnector {
     data: any,
   ): Promise<any> {
     if (await writeLocal(getMethodApiName(utype), 'update')) return updateLocal(utype, id, data);
+    const viaSync = await saveThroughSync(utype, id, data);
+    if (viaSync) return viaSync;
     const response = await fetch(
       `${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/?Untersuchung=${utype}`,
       {
@@ -880,6 +929,8 @@ class ApiConnector {
     data: object,
   ): Promise<T> {
     if (await writeLocal(getMethodApiName(utype), 'update')) return updateLocal<T>(utype, Number(id), data);
+    const viaSync = await saveThroughSync(utype, Number(id), data);
+    if (viaSync) return viaSync as T;
     const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/`);
     url.searchParams.append('Untersuchung', utype);
     const response = await fetch(url.toString(), {
@@ -900,7 +951,7 @@ class ApiConnector {
     utype: string,
     id: number | string,
   ): Promise<void> {
-    if (await writeLocal(getMethodApiName(utype), 'delete')) return deleteLocal(utype, Number(id));
+    if (await writeLocal(getMethodApiName(utype), 'delete')) return softDeleteLocal(getMethodApiName(utype), Number(id));
     const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/`);
     url.searchParams.append('Untersuchung', utype);
     const response = await fetch(url.toString(), {
@@ -911,6 +962,28 @@ class ApiConnector {
       throw new Error(`delete failed ${response.status}`);
     }
     await mirrorDelete(getMethodApiName(utype), Number(id));
+  }
+
+  /**
+   * Permanent delete of a Untersuchungsverfahren: removes the row on the server
+   * for good, also when it is only soft-deleted. Needs a server connection.
+   */
+  async permanentlyDeleteUntersuchungsverfahren(
+    utype: string,
+    id: number | string,
+  ): Promise<void> {
+    const type = getMethodApiName(utype);
+    if (localMode() && !(await isServerOnline())) throw new OfflineWriteError(type, 'delete');
+    const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/permanent/`);
+    url.searchParams.append('Untersuchung', type);
+    const response = await fetch(url.toString(), {
+      method: this.DELETE,
+      headers: await this.makeHeaders(),
+    });
+    if (response.status !== 204) {
+      throw await this.createHttpError(response);
+    }
+    await mirrorDelete(type, Number(id));
   }
 
   BWD = {
@@ -1033,7 +1106,10 @@ class ApiConnector {
       untersuchung: string,
       art?: string,
     ): Promise<any> {
-      if (await readLocal()) return getLocal(untersuchung, id);
+      if (await readLocal()) {
+        await refreshFromServer(untersuchung, id);
+        return getLocal(getMethodApiName(untersuchung), id);
+      }
       const url = new URL(
         `api/bwd/Untersuchungsverfahren/${id}/`,
         API_BASE_URL,
@@ -1062,7 +1138,7 @@ class ApiConnector {
       id: number,
       untersuchung: string,
     ): Promise<void> {
-      if (await writeLocal(getMethodApiName(untersuchung), 'delete')) return deleteLocal(untersuchung, id);
+      if (await writeLocal(getMethodApiName(untersuchung), 'delete')) return softDeleteLocal(getMethodApiName(untersuchung), id);
       const url = new URL(
         `api/bwd/Untersuchungsverfahren/${id}/`,
         API_BASE_URL,
@@ -1173,6 +1249,8 @@ class ApiConnector {
       data: any,
     ): Promise<any> {
       if (await writeLocal(getMethodApiName(untersuchung), 'update')) return updateLocal(untersuchung, id, data);
+      const viaSync = await saveThroughSync(untersuchung, id, data);
+      if (viaSync) return viaSync;
       const url = new URL(
         `api/bwd/Untersuchungsverfahren/${id}/`,
         API_BASE_URL,

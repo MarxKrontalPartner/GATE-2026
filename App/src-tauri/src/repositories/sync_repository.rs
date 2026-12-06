@@ -24,7 +24,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::entities::{
-    client_record_state as state, client_sync_changes as changes,
+    client_record_state as state, client_sync_change_log as change_log,
+    client_sync_changes as changes, client_sync_conflict_log as conflict_log,
     client_sync_conflicts as conflicts, client_sync_outbox as outbox,
 };
 use sea_orm::{DatabaseConnection, TransactionTrait};
@@ -94,6 +95,36 @@ async fn set_state<C: ConnectionTrait>(c: &C, table: &str, id: i64, status: &str
             }.insert(c).await.map_err(err)?;
         }
     }
+    if status == "synced" {
+        archive_resolved_conflicts(c, table, id).await?;
+    }
+    Ok(())
+}
+
+/// A synced record has no open work left: its resolved conflicts move from
+/// client_sync_conflicts to client_sync_conflict_log.
+async fn archive_resolved_conflicts<C: ConnectionTrait>(c: &C, table: &str, id: i64)
+    -> Result<(), String> {
+    let resolved = conflicts::Entity::find()
+        .filter(conflicts::Column::EntityTable.eq(table))
+        .filter(conflicts::Column::LocalPk.eq(id.to_string()))
+        .filter(conflicts::Column::Status.ne("unresolved"))
+        .all(c).await.map_err(err)?;
+    for row in resolved {
+        conflict_log::ActiveModel {
+            conflict_id: Set(row.conflict_id.clone()),
+            entity_table: Set(row.entity_table.clone()),
+            local_pk: Set(row.local_pk.clone()),
+            column_name: Set(row.column_name.clone()),
+            server_value: Set(row.server_value.clone()),
+            new_value: Set(row.new_value.clone()),
+            server_revision: Set(row.server_revision.clone()),
+            status: Set(row.status.clone()),
+            created_at: Set(row.created_at.clone()),
+            archived_at: Set(now()),
+        }.insert(c).await.map_err(err)?;
+        conflicts::Entity::delete_by_id(row.conflict_id).exec(c).await.map_err(err)?;
+    }
     Ok(())
 }
 
@@ -156,6 +187,46 @@ pub(crate) async fn clear_changes<C: ConnectionTrait>(c: &C, table: &str, id: i6
     Ok(())
 }
 
+/// True when the record has offline work the server does not have yet.
+pub async fn has_unsynced<C: ConnectionTrait>(c: &C, table: &str, id: i64) -> Result<bool, String> {
+    Ok(has_pending(c, table, &id.to_string()).await?
+        || has_open_conflict(c, table, id).await?
+        || is_offline_create(c, table, id).await?)
+}
+
+/// True when the record was created offline and is not on the server yet.
+pub(crate) async fn is_offline_create<C: ConnectionTrait>(c: &C, table: &str, id: i64)
+    -> Result<bool, String> {
+    Ok(get_state(c, table, id).await?.is_some_and(|s| s.sync_status == "new"))
+}
+
+/// Removes every sync trace of a record created offline that is deleted before
+/// it was sent: its pending create, record state, change rows and conflicts.
+pub(crate) async fn forget_offline_create<C: ConnectionTrait>(c: &C, table: &str, id: i64)
+    -> Result<(), String> {
+    let pk = id.to_string();
+    outbox::Entity::delete_many()
+        .filter(outbox::Column::EntityTable.eq(table))
+        .filter(outbox::Column::LocalPk.eq(pk.as_str()))
+        .exec(c).await.map_err(err)?;
+    discard_pending(c, table, id).await?;
+    state::Entity::delete_by_id((table.to_string(), pk)).exec(c).await.map_err(err)?;
+    Ok(())
+}
+
+/// Drops a record's unsent field changes and its conflicts. Used before an
+/// offline delete: the record is going away, so only the delete is sent and an
+/// old conflict on another field cannot block it.
+pub(crate) async fn discard_pending<C: ConnectionTrait>(c: &C, table: &str, id: i64)
+    -> Result<(), String> {
+    clear_changes(c, table, id).await?;
+    conflicts::Entity::delete_many()
+        .filter(conflicts::Column::EntityTable.eq(table))
+        .filter(conflicts::Column::LocalPk.eq(id.to_string()))
+        .exec(c).await.map_err(err)?;
+    Ok(())
+}
+
 /// Why a download must not overwrite the local record, if it must not:
 /// "changes" = unsent offline changes, "conflict" = the last sync reported a conflict.
 pub(crate) async fn keep_local_reason<C: ConnectionTrait>(c: &C, table: &str, id: i64)
@@ -213,14 +284,16 @@ pub async fn record_update<C: ConnectionTrait>(c: &C, table: &str, id: i64, fiel
     for op in &patch {
         upsert_change(c, table, &pk, op["field"].as_str().unwrap_or_default(), &op["base"], &op["new"]).await?;
     }
-    // Fields with an open conflict: the user saw the server value in the form,
-    // so it becomes the base of the change. The other fields are unaffected.
-    let rebased = rebase_conflicts(c, table, id, after).await?;
-    if patch.is_empty() && !rebased {
+    // Fields with an open conflict keep their old base: only the user's
+    // "Serverwert als Basis übernehmen" button moves it (`resolve_conflict`).
+    // The conflict row shows the latest local value.
+    note_local_values(c, table, id, after).await?;
+    if patch.is_empty() {
         return Ok(());
     }
-    let status = if has_pending(c, table, &pk).await? { "pending" } else { "synced" };
-    set_state(c, table, id, status, None, !patch.is_empty()).await
+    let status = if has_open_conflict(c, table, id).await? { "conflict" }
+        else if has_pending(c, table, &pk).await? { "pending" } else { "synced" };
+    set_state(c, table, id, status, None, true).await
 }
 
 /// Sets both values of a change row (insert or update); removes the row when
@@ -270,22 +343,47 @@ async fn mark_conflict<C: ConnectionTrait>(c: &C, row: conflicts::Model, status:
     Ok(())
 }
 
-/// Saving the form locally after a conflict: each conflicting field takes the
-/// server value as base and the saved value as new value (no change row when
-/// they are equal). The conflict is then handled (`resolved_local`).
-/// Returns true when the record had open conflicts.
-async fn rebase_conflicts<C: ConnectionTrait>(c: &C, table: &str, id: i64, after: &Value)
-    -> Result<bool, String> {
-    let open = open_conflicts(c, table, id).await?;
-    if open.is_empty() {
-        return Ok(false);
-    }
-    let pk = id.to_string();
-    for row in open {
+/// Keeps `new_value` of the record's open conflicts equal to the saved local value.
+async fn note_local_values<C: ConnectionTrait>(c: &C, table: &str, id: i64, after: &Value)
+    -> Result<(), String> {
+    for row in open_conflicts(c, table, id).await? {
         let new = after.get(&row.column_name).cloned().unwrap_or(Value::Null);
-        set_change(c, table, &pk, &row.column_name, &row.server_value, &new).await?;
-        mark_conflict(c, row, "resolved_local").await?;
+        if !same_value(&row.new_value, &new) {
+            let mut active = row.into_active_model();
+            active.new_value = Set(new);
+            active.update(c).await.map_err(err)?;
+        }
     }
+    Ok(())
+}
+
+/// The user's conflict button: the field's change now builds on the server value
+/// stored with the conflict (base = server value, new = local value). The next
+/// sync then passes the server's check and saves the local value. When the local
+/// value equals the server value, the change row is removed. The conflict is
+/// marked `resolved_local` and the record state updated. The server version
+/// reported with the conflict becomes the record's base server version (only
+/// forward: an older version never replaces a newer one).
+/// Returns false when the conflict is unknown or no longer open.
+pub async fn resolve_conflict<C: ConnectionTrait>(c: &C, conflict_id: &str) -> Result<bool, String> {
+    let Some(row) = conflicts::Entity::find_by_id(conflict_id.to_string())
+        .filter(conflicts::Column::Status.eq("unresolved"))
+        .one(c).await.map_err(err)? else { return Ok(false) };
+    let table = row.entity_table.clone();
+    let pk = row.local_pk.clone();
+    let id: i64 = pk.parse().map_err(err)?;
+    if let Some(change) = find_change(c, &table, &row.column_name, &pk).await? {
+        set_change(c, &table, &pk, &row.column_name, &row.server_value, &change.new_value).await?;
+    }
+    let conflict_version = row.server_revision.as_deref().and_then(|v| v.parse::<i64>().ok());
+    mark_conflict(c, row, "resolved_local").await?;
+    let known = get_state(c, &table, id).await?
+        .and_then(|s| s.base_server_revision)
+        .and_then(|v| v.parse::<i64>().ok());
+    let new_version = conflict_version.filter(|v| known.is_none_or(|k| *v > k));
+    let status = if has_open_conflict(c, &table, id).await? { "conflict" }
+        else if has_pending(c, &table, &pk).await? { "pending" } else { "synced" };
+    set_state(c, &table, id, status, new_version, false).await?;
     Ok(true)
 }
 
@@ -302,10 +400,18 @@ pub(crate) async fn resolve_conflicts_by_online_save<C: ConnectionTrait>(c: &C, 
 /// Builds the request body `[{"id": 2, "patch": [{"field", "base", "new"}]}]`
 /// from all unsent changes. Fields keep the order of the sync field list.
 pub async fn take_pending<C: ConnectionTrait>(c: &C, table: &str) -> Result<Vec<Value>, String> {
+    take_pending_for(c, table, None).await
+}
+
+/// Like `take_pending`, limited to one record when `only` is set (online save
+/// of a record with unsynced edits sends just that record through /sync/).
+pub async fn take_pending_for<C: ConnectionTrait>(c: &C, table: &str, only: Option<i64>)
+    -> Result<Vec<Value>, String> {
+    let only_pk = only.map(|id| id.to_string());
     let order = domain_service::sync_spec(table).map(|s| s.fields).unwrap_or(&[]);
     let position = |field: &str| order.iter().position(|f| *f == field).unwrap_or(usize::MAX);
     let mut groups: Vec<(i64, Vec<changes::Model>)> = Vec::new();
-    for row in change_rows(c, table, None).await? {
+    for row in change_rows(c, table, only_pk.as_deref()).await? {
         let id: i64 = row.row_pk.parse().map_err(err)?;
         match groups.iter_mut().find(|(g, _)| *g == id) {
             Some((_, rows)) => rows.push(row),
@@ -330,13 +436,25 @@ fn sent_patch(sent: &[Value], id: i64) -> Patch {
         .and_then(|item| item["patch"].as_array()).cloned().unwrap_or_default()
 }
 
-/// The server now holds the values that were sent for `id`. Changes that are
-/// still the sent value are removed; a field changed again meanwhile stays,
-/// based on the value the server now has.
-async fn clear_sent<C: ConnectionTrait>(c: &C, table: &str, id: i64, patch: &Patch) -> Result<(), String> {
+/// The server now holds the values that were sent for `id`. Each sent field
+/// change is written to client_sync_change_log (with the server `version`
+/// when known). Changes that are still the sent value are removed; a field
+/// changed again meanwhile stays, based on the value the server now has.
+async fn clear_sent<C: ConnectionTrait>(c: &C, table: &str, id: i64, patch: &Patch,
+    version: Option<i64>) -> Result<(), String> {
     let pk = id.to_string();
     for op in patch {
         let field = op["field"].as_str().unwrap_or_default();
+        change_log::ActiveModel {
+            table_name: Set(table.to_string()),
+            row_pk: Set(pk.clone()),
+            column_name: Set(field.to_string()),
+            base_value: Set(op["base"].clone()),
+            new_value: Set(op["new"].clone()),
+            server_version: Set(version.map(|v| v.to_string())),
+            synced_at: Set(now()),
+            ..Default::default()
+        }.insert(c).await.map_err(err)?;
         if let Some(row) = find_change(c, table, field, &pk).await? {
             if same_value(&row.new_value, &op["new"]) {
                 delete_change(c, table, field, &pk).await?;
@@ -380,7 +498,15 @@ pub async fn apply_response<C: ConnectionTrait>(c: &C, spec: DomainResource, sta
 
     for row in body["saved"].as_array().into_iter().flatten() {
         let id = row["id"].as_i64().ok_or("Saved row without id")?;
-        clear_sent(c, table, id, &sent_patch(sent, id)).await?;
+        let sent_fields = sent_patch(sent, id);
+        clear_sent(c, table, id, &sent_fields, row["version"].as_i64()).await?;
+        // The server accepted these fields, so their open conflicts are settled
+        // (normally already done by the conflict button).
+        for row in open_conflicts(c, table, id).await? {
+            if sent_fields.iter().any(|op| op["field"] == row.column_name.as_str()) {
+                mark_conflict(c, row, "resolved_local").await?;
+            }
+        }
         let pending = has_pending(c, table, &id.to_string()).await?;
         // A record with an open conflict keeps the local values of the conflicting fields.
         let conflict = has_open_conflict(c, table, id).await?;
@@ -433,13 +559,15 @@ pub async fn apply_response<C: ConnectionTrait>(c: &C, spec: DomainResource, sta
                 }
             }
         }
+        // The changes keep their old base: the conflict stays open until the user
+        // takes the server value as base with the conflict button (`resolve_conflict`).
         set_state(c, table, id, "conflict", None, false).await?;
         handled.push(id);
     }
 
     // Neither saved nor conflicting: the server already had these values.
     for id in sent_ids.into_iter().filter(|id| !handled.contains(id)) {
-        clear_sent(c, table, id, &sent_patch(sent, id)).await?;
+        clear_sent(c, table, id, &sent_patch(sent, id), None).await?;
         if !has_pending(c, table, &id.to_string()).await? {
             let status = if has_open_conflict(c, table, id).await? { "conflict" } else { "synced" };
             set_state(c, table, id, status, None, false).await?;
@@ -932,7 +1060,8 @@ mod tests {
             assert_eq!(open[0]["serverValue"], json!("L"));
             assert_eq!(open[0]["newValue"], json!("pendel"));
             assert_eq!(open[0]["serverVersion"], json!(6));
-            // Every change of the record stays, the conflicting one included.
+            // Every change of the record stays, with its old base: only the
+            // conflict button moves the base to the server value.
             assert_eq!(rows(&db).await, vec![
                 ("abgeschlossen".into(), json!(false), json!(true)),
                 ("hammertyp".into(), json!("N"), json!("pendel")),
@@ -951,34 +1080,64 @@ mod tests {
                 "conflicts": [{"field": "hammertyp", "server_value": "L"}]}]}), &sent).await.unwrap();
     }
 
+    /// The conflict button of the open Hammertyp conflict.
+    async fn press_conflict_button(db: &DatabaseConnection) -> bool {
+        let open = list_open(db).await.unwrap();
+        let id = open[0]["conflictId"].as_str().unwrap().to_string();
+        resolve_conflict(db, &id).await.unwrap()
+    }
+
     #[test]
-    fn saving_after_conflict_uses_server_value_as_base() {
+    fn saving_after_conflict_keeps_the_old_base_and_the_conflict() {
         tauri::async_runtime::block_on(async {
             let db = test_db().await;
             conflict_on_hammertyp(&db).await;
-            // The user saves the form again (here: also changes Bemerkung).
-            edit(&db, json!({"bemerkung": "geprüft"})).await;
+            // The user saves the form again without pressing the button.
+            edit(&db, json!({"hammertyp": "rueckprall", "bemerkung": "geprüft"})).await;
             assert_eq!(rows(&db).await, vec![
                 ("abgeschlossen".into(), json!(false), json!(true)),
                 ("bemerkung".into(), json!("Messstelle 1"), json!("geprüft")),
-                ("hammertyp".into(), json!("L"), json!("pendel")),
+                ("hammertyp".into(), json!("N"), json!("rueckprall")),
             ]);
-            assert!(list_open(&db).await.unwrap().is_empty());
-            assert_eq!(record_state(&db).await.sync_status, "pending");
-            assert_eq!(take_pending(&db, TABLE).await.unwrap(), vec![json!({"id": 5, "patch": [
-                {"field": "hammertyp", "base": "L", "new": "pendel"},
-                {"field": "bemerkung", "base": "Messstelle 1", "new": "geprüft"},
-                {"field": "abgeschlossen", "base": false, "new": true},
-            ]})]);
+            let open = list_open(&db).await.unwrap();
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0]["newValue"], json!("rueckprall"));
+            assert_eq!(record_state(&db).await.sync_status, "conflict");
         });
     }
 
     #[test]
-    fn saving_the_server_value_removes_the_conflicting_change() {
+    fn conflict_button_takes_the_server_value_as_base() {
         tauri::async_runtime::block_on(async {
             let db = test_db().await;
             conflict_on_hammertyp(&db).await;
+            assert!(press_conflict_button(&db).await);
+            assert_eq!(rows(&db).await, vec![
+                ("abgeschlossen".into(), json!(false), json!(true)),
+                ("hammertyp".into(), json!("L"), json!("pendel")),
+            ]);
+            assert!(list_open(&db).await.unwrap().is_empty());
+            let s = record_state(&db).await;
+            assert_eq!(s.sync_status, "pending");
+            // The server version reported with the conflict (6) is now the record's version.
+            assert_eq!(s.base_server_revision.as_deref(), Some("6"));
+            assert_eq!(take_pending(&db, TABLE).await.unwrap(), vec![json!({"id": 5, "patch": [
+                {"field": "hammertyp", "base": "L", "new": "pendel"},
+                {"field": "abgeschlossen", "base": false, "new": true},
+            ]})]);
+            // A second press does nothing.
+            assert!(!resolve_conflict(&db, "unknown").await.unwrap());
+        });
+    }
+
+    #[test]
+    fn conflict_button_on_the_server_value_removes_the_change() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            // The user types the server value into the field, saves, then presses the button.
             edit(&db, json!({"hammertyp": "L"})).await;
+            assert!(press_conflict_button(&db).await);
             assert_eq!(rows(&db).await, vec![("abgeschlossen".into(), json!(false), json!(true))]);
             assert!(list_open(&db).await.unwrap().is_empty());
         });
@@ -1007,9 +1166,12 @@ mod tests {
                 "conflicts": [{"id": 5, "version": 6,
                     "conflicts": [{"field": "hammertyp", "server_value": "L"}]}]});
             apply_response(&db, spec(), "CONFLICT", &conflict, &sent).await.unwrap();
-            // The next sync sends the same changes again.
+            // Without the button the next sync sends the changes again with the old base.
             let again = take_pending(&db, TABLE).await.unwrap();
-            assert_eq!(again, sent);
+            assert_eq!(again, vec![json!({"id": 5, "patch": [
+                {"field": "hammertyp", "base": "N", "new": "pendel"},
+                {"field": "abgeschlossen", "base": false, "new": true},
+            ]})]);
             // The same conflict reported again is stored once.
             apply_response(&db, spec(), "CONFLICT", &conflict, &again).await.unwrap();
             assert_eq!(list_open(&db).await.unwrap().len(), 1);
@@ -1017,6 +1179,67 @@ mod tests {
             // Downloads do not overwrite the record.
             let result = repo::mirror(&db, spec(), vec![server_row("server", 7)], false).await.unwrap();
             assert_eq!(result.skipped, vec![json!({"id": 5, "reason": "changes"})]);
+        });
+    }
+
+    #[test]
+    fn conflict_resolved_by_button_is_saved_by_the_next_sync() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            assert!(press_conflict_button(&db).await);
+            let sent = take_pending(&db, TABLE).await.unwrap();
+            let mut saved = server_row("Messstelle 1", 7);
+            saved["hammertyp"] = json!("pendel");
+            saved["abgeschlossen"] = json!(true);
+            apply_response(&db, spec(), "OK", &json!({"status": "OK", "conflicts": [],
+                "saved": [saved]}), &sent).await.unwrap();
+            assert!(rows(&db).await.is_empty());
+            assert!(list_open(&db).await.unwrap().is_empty());
+            assert_eq!(record_state(&db).await.sync_status, "synced");
+            // Synced: the resolved conflict left client_sync_conflicts for the log ...
+            assert!(conflicts::Entity::find().all(&db).await.unwrap().is_empty());
+            let archived = conflict_log::Entity::find().all(&db).await.unwrap();
+            assert_eq!(archived.len(), 1);
+            assert_eq!(archived[0].column_name, "hammertyp");
+            assert_eq!(archived[0].status, "resolved_local");
+            assert_eq!(archived[0].server_value, json!("L"));
+            // ... and the accepted changes are logged with the server version.
+            let logged: Vec<(String, Value, Value, Option<String>)> = change_log::Entity::find()
+                .order_by_asc(change_log::Column::LogId).all(&db).await.unwrap().into_iter()
+                .map(|r| (r.column_name, r.base_value, r.new_value, r.server_version)).collect();
+            assert_eq!(logged, vec![
+                ("hammertyp".into(), json!("L"), json!("pendel"), Some("7".into())),
+                ("abgeschlossen".into(), json!(false), json!(true), Some("7".into())),
+            ]);
+        });
+    }
+
+    #[test]
+    fn resolved_conflict_stays_until_the_record_is_synced() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            assert!(press_conflict_button(&db).await);
+            // Pending (not sent yet): the resolved conflict is kept, nothing logged.
+            let kept = conflicts::Entity::find().all(&db).await.unwrap();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].status, "resolved_local");
+            assert!(conflict_log::Entity::find().all(&db).await.unwrap().is_empty());
+            assert!(change_log::Entity::find().all(&db).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn per_record_pending_and_unsynced_check() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed(&db).await;
+            assert!(!has_unsynced(&db, TABLE, 5).await.unwrap());
+            edit(&db, json!({"bemerkung": "neu"})).await;
+            assert!(has_unsynced(&db, TABLE, 5).await.unwrap());
+            assert_eq!(take_pending_for(&db, TABLE, Some(5)).await.unwrap().len(), 1);
+            assert!(take_pending_for(&db, TABLE, Some(6)).await.unwrap().is_empty());
         });
     }
 
@@ -1093,6 +1316,53 @@ mod tests {
             assert_eq!(result.skipped, vec![json!({"id": 5, "reason": "changes"})]);
             assert_eq!(repo::get(&db, spec(), 5).await.unwrap()["bemerkung"], json!("offline"));
             assert_eq!(rows(&db).await.len(), 1);
+        });
+    }
+
+    #[test]
+    fn offline_delete_is_a_soft_delete_sent_as_field_patch() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed(&db).await;
+            // An earlier offline edit is dropped: only the delete is sent.
+            edit(&db, json!({"bemerkung": "geändert"})).await;
+            repo::soft_delete(&db, spec(), 5).await.expect("offline delete");
+
+            // Kept locally, but flagged and hidden from lists.
+            assert_eq!(repo::get(&db, spec(), 5).await.unwrap()["is_deleted"], json!(true));
+            assert!(repo::list(&db, spec(), vec![]).await.unwrap().is_empty());
+            assert_eq!(record_state(&db).await.sync_status, "pending");
+
+            // The next sync sends it through the normal /sync/ patch.
+            let body = take_pending(&db, TABLE).await.unwrap();
+            assert_eq!(body, vec![json!({"id": 5, "patch": [
+                {"field": "is_deleted", "base": false, "new": true}]})]);
+
+            let mut saved = server_row("Messstelle 1", 4);
+            saved["is_deleted"] = json!(true);
+            apply_response(&db, spec(), "OK", &json!({"status": "OK", "conflicts": [],
+                "saved": [saved]}), &body).await.unwrap();
+            assert!(rows(&db).await.is_empty());
+            assert_eq!(record_state(&db).await.sync_status, "synced");
+            assert!(repo::list(&db, spec(), vec![]).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn deleting_an_unsent_offline_create_removes_it_without_sync() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            let created = repo::create(&db, spec(), json!({
+                "datum": "2026-11-27", "sort_order": 1, "hammertyp": "N",
+                "schlagrichtung": "horizontal", "bemerkung": "neu"})).await.expect("offline create");
+            let temp = created["id"].as_i64().unwrap();
+            assert!(temp < 0);
+
+            repo::soft_delete(&db, spec(), temp).await.expect("delete offline create");
+            assert!(repo::get(&db, spec(), temp).await.is_err());
+            assert!(get_state(&db, TABLE, temp).await.unwrap().is_none());
+            assert!(take_creates(&db, spec()).await.unwrap().is_empty());
+            assert!(take_pending(&db, TABLE).await.unwrap().is_empty());
         });
     }
 }

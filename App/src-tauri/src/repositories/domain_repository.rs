@@ -147,6 +147,10 @@ where E: EntityTrait, E::Model: Serialize, C: ConnectionTrait {
         };
         finder = finder.filter(col.eq(arg));
     }
+    // Soft-deleted records (offline delete, or deleted on the server) are hidden.
+    if let Ok(deleted) = entity_column::<E>("is_deleted") {
+        finder = finder.filter(deleted.eq(false));
+    }
     if let Ok(order) = entity_column::<E>("sort_order") {
         finder = finder.order_by_asc(order);
     }
@@ -602,19 +606,51 @@ pub async fn mirror(db: &DatabaseConnection, spec: DomainResource, records: Vec<
     Ok(result)
 }
 
+/// Offline delete of a synchronized investigation.
+/// - Record already on the server: soft delete (`is_deleted = true`). `update`
+///   records it as a field change, so the next sync sends
+///   `{"field": "is_deleted", "base": false, "new": true}` through `/sync/`.
+/// - Record created offline (status "new"): it never reached the server, so it
+///   is removed locally together with its pending create – nothing is sent.
+pub async fn soft_delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
+    -> Result<(), String> {
+    use crate::repositories::sync_repository;
+    if crate::services::domain_service::sync_spec(spec.table).is_none() {
+        return Err(format!("{} cannot be deleted offline", spec.table));
+    }
+    let txn = db.begin().await.map_err(|e| e.to_string())?;
+    if sync_repository::is_offline_create(&txn, spec.table, id).await? {
+        delete_in(&txn, spec, id).await?;
+        sync_repository::forget_offline_create(&txn, spec.table, id).await?;
+        return txn.commit().await.map_err(|e| e.to_string());
+    }
+    // Other unsent edits and old conflicts of this record are dropped, so the
+    // sync sends only the delete and a conflict on another field cannot block it.
+    sync_repository::discard_pending(&txn, spec.table, id).await?;
+    txn.commit().await.map_err(|e| e.to_string())?;
+    update(db, spec, id, serde_json::json!({ "is_deleted": true })).await.map(|_| ())
+}
+
 pub async fn delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
     -> Result<(), String> {
     let txn = db.begin().await.map_err(|e| e.to_string())?;
+    delete_in(&txn, spec, id).await?;
+    txn.commit().await.map_err(|e| e.to_string())
+}
+
+/// Hard delete of a local record and its links, inside the caller's transaction.
+async fn delete_in<C: ConnectionTrait>(txn: &C, spec: DomainResource, id: i64)
+    -> Result<(), String> {
     // Dashboard metadata references the domain Bauwerk. Remove its dependents
     // inside the same transaction before deleting the domain record.
     if spec.table == "assetverwaltung_bauwerk" {
         entities::client_dashboard_bauwerk_baseline::Entity::delete_by_id(id)
-            .exec(&txn).await.map_err(|e| e.to_string())?;
+            .exec(txn).await.map_err(|e| e.to_string())?;
         entities::client_dashboard_recent_bauwerk::Entity::delete_by_id(id)
-            .exec(&txn).await.map_err(|e| e.to_string())?;
+            .exec(txn).await.map_err(|e| e.to_string())?;
     }
     for rel in spec.relations {
-        with_join!(rel.table, erase_parent_links, &txn, rel, id)?;
+        with_join!(rel.table, erase_parent_links, txn, rel, id)?;
     }
     if spec.table == "bauwerksdiagnostik_media" {
         for table in [
@@ -629,7 +665,7 @@ pub async fn delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
             "bauwerksdiagnostik_rueckprallhammer_messprotokolle",
             "bauwerksdiagnostik_untersuchungsstelle_media",
         ] {
-            with_join!(table, delete_media_links, &txn, id)?;
+            with_join!(table, delete_media_links, txn, id)?;
         }
         // A few Django polymorphic references have no modeled relation in SeaORM.
         // Keep their nulling narrowly isolated; never expose user-provided SQL names.
@@ -653,18 +689,18 @@ pub async fn delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
             match kind {
                 "image" => { entities::bauwerksdiagnostik_imagemedia::Entity::delete_many()
                     .filter(entities::bauwerksdiagnostik_imagemedia::Column::MediaPtrId.eq(id))
-                    .exec(&txn).await.map_err(|e| e.to_string())?; }
+                    .exec(txn).await.map_err(|e| e.to_string())?; }
                 "document" => { entities::bauwerksdiagnostik_documentmedia::Entity::delete_many()
                     .filter(entities::bauwerksdiagnostik_documentmedia::Column::MediaPtrId.eq(id))
-                    .exec(&txn).await.map_err(|e| e.to_string())?; }
+                    .exec(txn).await.map_err(|e| e.to_string())?; }
                 _ => { entities::bauwerksdiagnostik_messdateimedia::Entity::delete_many()
                     .filter(entities::bauwerksdiagnostik_messdateimedia::Column::MediaPtrId.eq(id))
-                    .exec(&txn).await.map_err(|e| e.to_string())?; }
+                    .exec(txn).await.map_err(|e| e.to_string())?; }
             }
         }
     }
-    with_domain!(spec.table, delete_row, &txn, id)?;
-    txn.commit().await.map_err(|e| e.to_string())
+    with_domain!(spec.table, delete_row, txn, id)?;
+    Ok(())
 }
 
 async fn erase_parent_links<E, C>(conn: &C, rel: &Relation, id: i64) -> Result<(), String>

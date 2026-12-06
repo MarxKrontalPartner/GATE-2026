@@ -22,6 +22,7 @@ pub fn run() {
             commands::local_data::local_create,
             commands::local_data::local_update,
             commands::local_data::local_delete,
+            commands::local_data::local_soft_delete,
             commands::local_data::local_import,
             commands::local_data::local_import_links,
             commands::local_data::local_mirror,
@@ -36,6 +37,8 @@ pub fn run() {
             commands::sync::sync_take_pending,
             commands::sync::sync_apply,
             commands::sync::sync_list_conflicts,
+            commands::sync::sync_resolve_conflict,
+            commands::sync::sync_has_unsynced,
             commands::sync::sync_take_creates,
             commands::sync::sync_apply_creates,
         ])

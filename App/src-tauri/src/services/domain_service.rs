@@ -89,28 +89,28 @@ pub struct SyncSpec {
 const RUECK_SYNC_FIELDS: &[&str] = &[
     "hammertyp", "schlagrichtung", "oberflaecheGeschliffen", "kalibriertAm",
     "messreihe", "medianRueckprallwert", "datum", "zeit", "bemerkung",
-    "lufttemperatur", "luftfeuchte", "abgeschlossen",
+    "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
     "untersuchungsstelle", "projekt", "bauwerk",
 ];
 const KERN_SYNC_FIELDS: &[&str] = &[
-    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen",
+    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
     "untersuchungsstelle", "projekt", "bauwerk",
     "durchmesser", "bohrlaenge", "neigungswinkel", "kuehlung", "verschlussmaterial",
     "bohrkern", "schichtaufbau", "bewehrungAngeschnitten", "kernVollstaendig",
 ];
 const RISS_SYNC_FIELDS: &[&str] = &[
-    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen",
+    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
     "untersuchungsstelle", "projekt", "bauwerk",
     "messmittel", "risse", "maxRissbreite", "monitoringEmpfohlen",
 ];
 const CHLOR_SYNC_FIELDS: &[&str] = &[
-    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen",
+    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
     "untersuchungsstelle", "projekt", "bauwerk",
     "probe", "pruefstelle", "analyseverfahren", "chloridgehaltZement",
     "zementgehaltAnnahme", "grenzwertUeberschritten",
 ];
 const DRUCK_SYNC_FIELDS: &[&str] = &[
-    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen",
+    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
     "untersuchungsstelle", "projekt", "bauwerk",
     "probe", "pruefalter", "lagerung", "bruchlast", "druckfestigkeit", "bruchbild",
 ];

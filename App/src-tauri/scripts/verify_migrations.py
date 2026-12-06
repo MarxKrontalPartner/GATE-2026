@@ -12,7 +12,7 @@ tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=
 app = [t for t in tables if not t.startswith('client_')]
 meta = [t for t in tables if t.startswith('client_')]
 assert len(app) == 35, f'Expected 35 domain tables, got {len(app)}'
-assert len(meta) == 9, f'Expected 9 client tables, got {len(meta)}'
+assert len(meta) == 16, f'Expected 16 client tables, got {len(meta)}'
 for table in tables:
     for fk in conn.execute(f'PRAGMA foreign_key_list("{table}")'):
         assert fk[2] in tables, f'{table} references missing {fk[2]}'
