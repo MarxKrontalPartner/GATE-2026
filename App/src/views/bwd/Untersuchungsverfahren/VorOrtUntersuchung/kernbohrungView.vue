@@ -3,7 +3,7 @@
     <GateActionButton intent="quiet" :prepend-icon="mdiArrowLeft" @click="goBack">Zur Untersuchungsstelle</GateActionButton>
     <GatePageHeader title="Kernbohrung" :subtitle="`Vor-Ort-Untersuchung · ID ${currentUntersuchung.id || ''} · lokal gespeichert`">
       <template #actions>
-        <v-chip v-if="conflictFields.length" color="error" variant="tonal" size="large">{{ conflictFields.length }} offene Konflikte</v-chip>
+        <v-chip v-if="conflictFields.length" color="error" variant="tonal" size="large">{{ conflictFields.length === 1 ? '1 offener Konflikt' : `${conflictFields.length} offene Konflikte` }}</v-chip>
         <GateActionButton v-if="!editing" :disabled="conflictBlocked || refreshingConflict" intent="primary" :prepend-icon="mdiPencil" @click="startEditing">Bearbeiten</GateActionButton>
         <template v-else>
           <GateActionButton intent="quiet" :disabled="saving" @click="cancelEditing">Abbrechen</GateActionButton>
@@ -24,9 +24,12 @@
       Mit „Abbrechen“ verwerfen Sie noch nicht gespeicherte Formulareingaben.
     </v-alert>
 
-    <v-alert v-if="conflictFields.length" type="warning" variant="tonal" class="mb-4">{{ conflictFields.length }} offene Konflikte. Bitte prüfen Sie die markierten Felder und Bereiche.</v-alert>
-    <div class="conflict-layout" :class="{ 'conflict-layout--open': conflictPanelVisible }">
-    <div class="gate-kernbohrung-page__sections">
+    <v-alert v-if="conflictFields.length" type="warning" variant="tonal" class="mb-4">{{ conflictFields.length === 1 ? '1 offener Konflikt' : `${conflictFields.length} offene Konflikte` }}. Bitte wählen Sie für jedes Feld den gewünschten Wert.</v-alert>
+    <div class="conflict-layout">
+          <SyncConflictNotice comparison table="bauwerksdiagnostik_kernbohrung" :record-id="currentUntersuchung.id"
+        :version="currentUntersuchung" :disabled="editing || saving || creatingCore || refreshingConflict"
+        @field-status="conflictStatus = $event" @state="onConflictState" @resolved="refreshResolvedRecord" />
+    <div v-show="!conflictFields.length || editing" class="gate-kernbohrung-page__sections">
       <div :class="{ 'conflict-section--marked': conflictFields.some(f => ['datum', 'zeit', 'bemerkung', 'lufttemperatur', 'luftfeuchte', 'abgeschlossen', 'projekt', 'bauwerk', 'untersuchungsstelle'].includes(f)) }">
 <InvestigationBasicsFields :conflict-status="conflictStatus" :draft="draft" :editing="editing" :people="people"
         :allow-personnel-edit="canEditPersonnel" :people-loading="loadingPeople"
@@ -92,9 +95,7 @@
           :enabled="editing" />
       </GateFormSection>
     </div>
-      <SyncConflictNotice table="bauwerksdiagnostik_kernbohrung" :record-id="currentUntersuchung.id"
-        :version="currentUntersuchung" :disabled="editing || saving || creatingCore || refreshingConflict"
-        @field-status="conflictStatus = $event" @state="onConflictState" @resolved="refreshResolvedRecord" />
+
     </div>
 
     <div class="gate-kernbohrung-page__footer">
@@ -154,12 +155,12 @@ const editing = ref(false);
 const conflictStatus = ref<Record<string, { number: number; resolved: boolean }>>({});
 const conflictFields = ref<string[]>([]);
 const conflictBlocked = ref(false);
-const conflictPanelVisible = ref(false);
+
 const refreshingConflict = ref(false);
 function onConflictState(fields: string[], blocked: boolean) {
   conflictFields.value = fields;
   conflictBlocked.value = blocked;
-  if (blocked || fields.length) conflictPanelVisible.value = true;
+
 }
 async function refreshResolvedRecord(id: number) {
   refreshingConflict.value = true;

@@ -1,5 +1,29 @@
 <template>
   <v-card v-if="conflicts.length || resolved.length || error" variant="outlined" class="conflict-panel">
+    <template v-if="comparison">
+      <v-card-title class="conflict-panel-title">Konfliktlösung</v-card-title>
+      <v-card-text>
+        <v-alert v-if="error" type="error" variant="tonal" class="mb-3">{{ error }}</v-alert>
+        <v-alert v-if="disabled" type="info" variant="tonal">Beenden Sie zuerst die Bearbeitung.</v-alert>
+        <div class="comparison-summary">
+          <div><strong>{{ total }} Konflikte · {{ selectedCount }} ausgewählt · {{ resolved.length }} gelöst · {{ conflicts.length - selectedCount }} ohne Auswahl</strong>
+          <v-progress-linear :model-value="total ? 100 * (selectedCount + resolved.length) / total : 0" color="primary" height="8" rounded class="my-3" /></div>
+          <v-btn color="primary" :loading="busy" :disabled="disabled || busy || loading || !!error || !conflicts.length || selectedCount !== conflicts.length" @click="submitAll">Konflikte lösen</v-btn>
+        </div>
+        <div v-if="conflicts.length" class="comparison-columns"><strong>Offline-Formular (Lokal)</strong><strong>Server-Formular</strong></div>
+        <div v-for="item in conflicts" :key="item.conflictId" class="comparison-row">
+          <div class="comparison-label"><strong>{{ fieldLabel(item.field) }}</strong><span :class="{ 'comparison-tick': selections[item.conflictId] }">{{ selections[item.conflictId] ? '✓ Ausgewählt' : '○ Offen' }}</span></div>
+          <div class="comparison-columns" role="group" :aria-label="fieldLabel(item.field)">
+            <button v-for="side in sides" :key="side" type="button" class="comparison-value" :class="{ 'comparison-selected': selections[item.conflictId] === side }" :aria-pressed="selections[item.conflictId] === side" :disabled="busy || loading || disabled" @click="selections[item.conflictId] = side"><small>{{ side === 'local' ? 'Lokaler Wert' : 'Serverwert' }}</small><span>{{ formatValue(side === 'local' ? item.newValue : item.serverValue, item.field) }}</span></button>
+          </div>
+        </div>
+        <div v-for="item in resolved" :key="item.conflictId" class="conflict-done">✓ {{ fieldLabel(item.field) }} · Lokal gelöst</div>
+        <v-alert v-if="!conflicts.length && resolved.length && !error" type="success" variant="tonal">Alle angezeigten Konflikte wurden lokal gelöst. Bitte synchronisieren Sie die Änderungen.</v-alert>
+        <p class="text-caption mt-3">Die Auswahl wird erst beim Bestätigen gespeichert. Die Serverübertragung erfolgt bei der nächsten Synchronisierung.</p>
+        <v-btn variant="text" :disabled="busy || loading" @click="load">Aktualisieren</v-btn>
+      </v-card-text>
+    </template>
+    <template v-else>
     <v-card-title class="conflict-panel-title">Konflikte lösen</v-card-title>
     <v-card-text>
       <v-alert v-if="error" type="error" variant="tonal" class="mb-3">{{ error }}</v-alert>
@@ -24,6 +48,7 @@
       <v-alert v-else-if="resolved.length && !error" type="success" variant="tonal">Alle angezeigten Konflikte wurden lokal gelöst.</v-alert>
       <v-btn block variant="text" :disabled="busy" @click="load">Aktualisieren</v-btn>
     </v-card-text>
+    </template>
   </v-card>
 </template>
 <script setup lang="ts">
@@ -32,7 +57,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { listConflicts, resolveConflict } from '@/services/syncService';
 import type { SyncConflict, ConflictChoice } from '@/services/syncService';
 import './SyncConflictNotice.styles.scss';
-const props = defineProps<{table: string; recordId: number | string | null | undefined; version?: unknown; disabled?: boolean}>();
+const props = defineProps<{table: string; recordId: number | string | null | undefined; version?: unknown; disabled?: boolean; comparison?: boolean}>();
 const emit = defineEmits<{(e: 'field-status', fields: Record<string, { number: number; resolved: boolean }>): void; (e: 'state', fields: string[], blocked: boolean): void; (e: 'resolved', id: number): void}>();
 const conflicts = ref<SyncConflict[]>([]);
 const resolved = ref<SyncConflict[]>([]);
@@ -41,6 +66,10 @@ const numberOf = (id: string) => numbers.value[id] ?? 0;
 const activeId = ref('');
 const choice = ref<ConflictChoice | null>(null);
 const busy = ref(false);
+const loading = ref(false);
+const sides: ConflictChoice[] = ['local', 'server'];
+const selections = ref<Record<string, ConflictChoice>>({});
+const selectedCount = computed(() => conflicts.value.filter(c => selections.value[c.conflictId]).length);
 const error = ref('');
 const active = computed(() => conflicts.value.find(c => c.conflictId === activeId.value));
 const total = computed(() => conflicts.value.length + resolved.value.length);
@@ -88,19 +117,26 @@ async function load() {
   const token = ++request;
   const id = Number(props.recordId);
   const key = `${props.table}:${id}`;
-  if (key !== context) { context = key; numbers.value = {}; resolved.value = []; conflicts.value = []; select(''); }
+  if (key !== context) { selections.value = {}; context = key; numbers.value = {}; resolved.value = []; conflicts.value = []; select(''); }
   error.value = '';
   if (!isTauri() || !Number.isSafeInteger(id) || id <= 0) { conflicts.value = []; return; }
+  loading.value = true;
   try {
     const all = await listConflicts();
     if (token !== request) return;
-    conflicts.value = all.filter(c => c.table === props.table && c.id === id);
+    const fresh = all.filter(c => c.table === props.table && c.id === id);
+    for (const old of conflicts.value) {
+      const current = fresh.find(c => c.conflictId === old.conflictId);
+      if (!current || JSON.stringify(current) !== JSON.stringify(old)) delete selections.value[old.conflictId];
+    }
+    conflicts.value = fresh;
     for (const item of conflicts.value) {
       if (!numberOf(item.conflictId)) numbers.value[item.conflictId] = Object.keys(numbers.value).length + 1;
     }
     resolved.value = resolved.value.filter(r => !conflicts.value.some(c => c.field === r.field));
     select(conflicts.value.find(c => c.conflictId === activeId.value)?.conflictId ?? conflicts.value[0]?.conflictId ?? '');
   } catch (cause) { if (token === request) error.value = `Konflikte konnten nicht geladen werden: ${String(cause)}`; }
+  finally { if (token === request) loading.value = false; }
 }
 async function confirm() {
   const item = active.value; const selected = choice.value;
@@ -117,8 +153,37 @@ async function confirm() {
   } catch (cause) { if (key === context) { await load(); error.value = `Auswahl konnte nicht gespeichert werden: ${String(cause)}`; } }
   finally { busy.value = false; }
 }
+async function submitAll() {
+  if (busy.value || loading.value || props.disabled || error.value || !conflicts.value.length || selectedCount.value !== conflicts.value.length) return;
+  const key = context;
+  const batch = conflicts.value.map(item => ({ item, choice: selections.value[item.conflictId]! }));
+  busy.value = true;
+  error.value = '';
+  let completed = 0;
+  let failure = '';
+  try {
+    for (const entry of batch) {
+      if (key !== context) break;
+      await resolveConflict(entry.item, entry.choice);
+      if (key !== context) break;
+      resolved.value.push(entry.item);
+      conflicts.value = conflicts.value.filter(c => c.conflictId !== entry.item.conflictId);
+      delete selections.value[entry.item.conflictId];
+      completed++;
+    }
+  } catch (cause) {
+    failure = `Teilweise gespeichert (${completed}/${batch.length}). Bitte prüfen Sie die verbleibenden Konflikte: ${String(cause)}`;
+  } finally {
+    if (key === context) {
+      await load();
+      if (completed) emit('resolved', batch[0]!.item.id);
+      if (failure) error.value = failure;
+    }
+    busy.value = false;
+  }
+}
 watch(() => [props.table, props.recordId, props.version], () => void load(), { immediate: true });
-watch(() => [conflicts.value, busy.value, error.value] as const, () => emit('state', conflicts.value.map(c => c.field), busy.value || !!error.value || conflicts.value.length > 0), { immediate: true });
+watch(() => [conflicts.value, busy.value, error.value, loading.value] as const, () => emit('state', conflicts.value.map(c => c.field), busy.value || loading.value || !!error.value || conflicts.value.length > 0), { immediate: true });
 watch(() => [conflicts.value, resolved.value, numbers.value] as const, () => {
   const fields: Record<string, { number: number; resolved: boolean }> = {};
   for (const item of resolved.value) fields[item.field] = { number: numberOf(item.conflictId), resolved: true };
