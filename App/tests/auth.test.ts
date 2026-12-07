@@ -231,4 +231,86 @@ describe('authentication: login and logout', () => {
             /\/auth\/logout\/$/,
         );
     });
+
+    it('keeps the session when token refresh temporarily cannot reach the server', async () => {
+        storage.set('auth.access', 'old-access');
+        storage.set('auth.refresh', 'old-refresh');
+
+        fetchMock
+            .mockResolvedValueOnce(new Response(null, { status: 401 }))
+            .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+        const auth = await import('@/services/auth');
+        const { API_BASE_URL } = await import('@/config/apiBase');
+        const onLoggedOut = vi.fn();
+
+        auth.installAuthFetch(onLoggedOut);
+
+        const response = await window.fetch(
+            `${API_BASE_URL}/assetverwaltung/bauwerk/`,
+        );
+
+        expect(response.status).toBe(401);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(String(fetchMock.mock.calls[1]![0])).toBe(
+            `${API_BASE_URL}/auth/token/refresh/`,
+        );
+
+        expect(storage.get('auth.access')).toBe('old-access');
+        expect(storage.get('auth.refresh')).toBe('old-refresh');
+        expect(auth.isLoggedIn()).toBe(true);
+        expect(onLoggedOut).not.toHaveBeenCalled();
+    });
+
+    it('can refresh successfully after a temporary refresh connection failure', async () => {
+        storage.set('auth.access', 'old-access');
+        storage.set('auth.refresh', 'old-refresh');
+
+        fetchMock
+            // First request: refresh cannot reach the server.
+            .mockResolvedValueOnce(new Response(null, { status: 401 }))
+            .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+            // Later request: refresh succeeds and the API request is retried.
+            .mockResolvedValueOnce(new Response(null, { status: 401 }))
+            .mockResolvedValueOnce(
+                new Response(
+                    JSON.stringify({
+                        access: 'fresh-access',
+                        refresh: 'fresh-refresh',
+                    }),
+                    { status: 200 },
+                ),
+            )
+            .mockResolvedValueOnce(new Response(null, { status: 200 }));
+
+        const auth = await import('@/services/auth');
+        const { API_BASE_URL } = await import('@/config/apiBase');
+        const onLoggedOut = vi.fn();
+
+        auth.installAuthFetch(onLoggedOut);
+
+        const url = `${API_BASE_URL}/assetverwaltung/bauwerk/`;
+
+        const first = await window.fetch(url);
+        expect(first.status).toBe(401);
+        expect(auth.isLoggedIn()).toBe(true);
+        expect(onLoggedOut).not.toHaveBeenCalled();
+
+        const second = await window.fetch(url);
+        expect(second.status).toBe(200);
+        expect(fetchMock).toHaveBeenCalledTimes(5);
+
+        expect(String(fetchMock.mock.calls[3]![0])).toBe(
+            `${API_BASE_URL}/auth/token/refresh/`,
+        );
+
+        const retryOptions = fetchMock.mock.calls[4]![1] as RequestInit;
+        expect(new Headers(retryOptions.headers).get('Authorization')).toBe(
+            'Bearer fresh-access',
+        );
+
+        expect(storage.get('auth.access')).toBe('fresh-access');
+        expect(storage.get('auth.refresh')).toBe('fresh-refresh');
+        expect(onLoggedOut).not.toHaveBeenCalled();
+    });
 });
