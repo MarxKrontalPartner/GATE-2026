@@ -62,11 +62,62 @@ class BaseViewSet(viewsets.ModelViewSet):
         else:
             objects = model.objects.all()
 
+        objects = self._hide_soft_deleted(objects)
+
         # Checks if the order_field is set and orders the objects
         if hasattr(self.Meta, "order_field"):
             return objects.order_by(self.Meta.order_field)
         else:
             return objects
+
+    # ------------------------------------------------------------------ soft delete
+
+    # Actions that must also see soft-deleted rows: sync (so a repeated delete
+    # patch is a harmless no-op) and the permanent delete path.
+    SEES_SOFT_DELETED = ("sync", "permanent_delete")
+
+    @staticmethod
+    def supports_soft_delete(model) -> bool:
+        return any(f.name == "is_deleted" for f in model._meta.get_fields())
+
+    def _hide_soft_deleted(self, objects):
+        """Soft-deleted rows are hidden unless the action needs them or the
+        client asks for them with ?include_deleted=1 (offline download)."""
+        model = getattr(objects, "model", None)
+        if model is None or not self.supports_soft_delete(model):
+            return objects
+        if getattr(self, "action", None) in self.SEES_SOFT_DELETED:
+            return objects
+        request = getattr(self, "request", None)
+        if request is not None and request.query_params.get("include_deleted") in ("1", "true"):
+            return objects
+        return objects.filter(is_deleted=False)
+
+    def perform_destroy(self, instance):
+        # DELETE is a soft delete for models with is_deleted; the row stays and
+        # can be removed for good with DELETE <id>/permanent/.
+        if self.supports_soft_delete(type(instance)):
+            instance.is_deleted = True
+            update_fields = ["is_deleted"]
+            if hasattr(instance, "version"):
+                instance.version += 1
+                update_fields.append("version")
+            instance.save(update_fields=update_fields)
+        else:
+            super().perform_destroy(instance)
+
+    @action(detail=True, methods=["delete"], url_path="permanent")
+    def permanent_delete(self, request, *args, **kwargs):
+        """DELETE <resource>/<id>/permanent/ – removes the row for good,
+        also when it is already soft-deleted."""
+        model = getattr(self.Meta, "model", None)
+        if model is None or not self.supports_soft_delete(model):
+            raise exceptions.MethodNotAllowed(
+                request.method, detail="This model has no soft delete; use DELETE."
+            )
+        instance = self.get_object()
+        instance.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     def create(self, request, *args, **kwargs):
         # many parameter added

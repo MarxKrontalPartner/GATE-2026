@@ -61,6 +61,11 @@ class Untersuchungsverfahren(BaseModel):
 
     sort_order = models.PositiveIntegerField(default=0, db_index=True)
 
+    # Soft delete: hidden from lists and lookups, but kept in the database.
+    # Set by DELETE and by the sync patch {"field": "is_deleted", "base": false,
+    # "new": true}; removed for good only by the permanent delete path.
+    is_deleted = models.BooleanField(default=False, db_index=True)
+
     def _get_next_sort_order(self):
         max_sort_order = 0
         for model in _all_concrete_subclasses(Untersuchungsverfahren):
@@ -122,6 +127,7 @@ UNTERSUCHUNG_EDITABLE = [
     "untersuchungsstelle",
     "projekt",
     "bauwerk",
+    "is_deleted",
 ]
 
 

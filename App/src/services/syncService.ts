@@ -85,7 +85,19 @@ async function syncResourceInternal(resource: string, headers: Record<string, st
   }
   result.created = created;
   // 2. Changes of existing records.
-  const { endpoint, body } = await invoke<{ endpoint: string; body: unknown[] }>('sync_take_pending', { resource });
+  const patches = await sendPatches(resource, headers);
+  return { ...result, ...patches, failed: result.failed || patches.failed };
+}
+
+/**
+ * Sends the field changes of one type (or of one record, when `id` is set)
+ * through PATCH <type>/sync/ and stores the answer.
+ */
+async function sendPatches(resource: string, headers: Record<string, string>, id?: number)
+  : Promise<Pick<SyncResult, 'sent' | 'saved' | 'conflicts' | 'failed'>> {
+  const result = { sent: 0, saved: 0, conflicts: 0, failed: false };
+  const { endpoint, body } = await invoke<{ endpoint: string; body: unknown[] }>(
+    'sync_take_pending', { resource, id: id ?? null });
   result.sent = body.length;
   if (!body.length) return result;
 
@@ -171,9 +183,25 @@ export const resolveConflict = (
         newValue: conflict.newValue,
         serverVersion: conflict.serverVersion,
     }));
-    return enqueueOperation(() => invoke<void>('sync_resolve_conflict', {
+    return enqueueOperation(() => invoke<void>('sync_resolve_conflict_checked', {
         conflictId,
         choice,
         expected,
     }));
 };
+
+/** Team API: check whether a record has pending local work. */
+export async function hasUnsynced(resource: string, id: number): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('sync_has_unsynced', { resource, id });
+}
+
+export async function syncRecord(resource: string, id: number, headers: Record<string, string> = {})
+  : Promise<Pick<SyncResult, 'sent' | 'saved' | 'conflicts' | 'failed'>> {
+  if (!isTauri() || id <= 0) return { sent: 0, saved: 0, conflicts: 0, failed: false };
+  return enqueueOperation(() => sendPatches(resource, headers, id));
+}
+
+/** Team's original rebase command; existing UI uses checked resolution above. */
+export const resolveConflictBase = (conflictId: string) =>
+  enqueueOperation(() => invoke<boolean>('sync_resolve_conflict', { conflictId }));

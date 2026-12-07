@@ -33,7 +33,7 @@ export async function prepareOfflineData(): Promise<{ records: number; files: nu
     stages.push({ resource, records: asRecords(await readJson(`bwd/${resource}/`), resource) });
   }
   // The existing endpoint includes all five supported diagnostic types.
-  const grouped = await readJson('bwd/Untersuchungsverfahren/?art=all');
+  const grouped = await readJson('bwd/Untersuchungsverfahren/?art=all&include_deleted=1');
   for (const category of ['VorOrtUntersuchung', 'Laboruntersuchung']) {
     const types = grouped?.[category];
     if (!types || typeof types !== 'object') throw new Error(`Missing ${category} in diagnostic export`);
@@ -98,7 +98,7 @@ export async function downloadBauwerk(bauwerkId: number):
   const stellen = asRecords(await readJson(`bwd/Untersuchungsstelle/?bauwerk_id=${bauwerkId}`), 'Untersuchungsstelle');
 
   const diagnostics: PlannedImport[] = [];
-  const grouped = await readJson(`bwd/Untersuchungsverfahren/?art=all&bauwerk=${bauwerkId}`);
+  const grouped = await readJson(`bwd/Untersuchungsverfahren/?art=all&bauwerk=${bauwerkId}&include_deleted=1`);
   for (const category of ['VorOrtUntersuchung', 'Laboruntersuchung']) {
     const types = grouped?.[category];
     if (!types || typeof types !== 'object') throw new Error(`Missing ${category} in diagnostic export`);

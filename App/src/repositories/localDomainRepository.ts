@@ -31,6 +31,15 @@ export async function deleteLocal(resource: string, id: number): Promise<void> {
   ensureNative();
   await invoke('local_delete', { resource, id });
 }
+/**
+ * Offline delete of one of the five synchronized investigation types:
+ * a soft delete (is_deleted = true) that the next "Synchronisieren" sends
+ * through the /sync/ patch. A record created offline is removed locally.
+ */
+export async function softDeleteLocal(resource: string, id: number): Promise<void> {
+  ensureNative();
+  await invoke('local_soft_delete', { resource, id });
+}
 export async function importLocal(resource: string, records: LocalRecord[]): Promise<number> {
   ensureNative();
   return invoke<number>('local_import', { resource, records });

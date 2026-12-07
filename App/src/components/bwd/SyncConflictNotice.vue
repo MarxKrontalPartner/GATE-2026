@@ -53,6 +53,7 @@ const FIELD_LABELS: Record<string, string> = {
   datum: 'Datum', zeit: 'Zeit', bemerkung: 'Bemerkung',
   lufttemperatur: 'Lufttemperatur', luftfeuchte: 'Luftfeuchte', abgeschlossen: 'Abgeschlossen',
   untersuchungsstelle: 'Untersuchungsstelle', projekt: 'Projekt', bauwerk: 'Bauwerk',
+  is_deleted: 'Gelöscht',
   // Kernbohrung
   durchmesser: 'Durchmesser', bohrlaenge: 'Bohrlänge', neigungswinkel: 'Neigungswinkel',
   kuehlung: 'Kühlung', verschlussmaterial: 'Verschlussmaterial', bohrkern: 'Bohrkern',

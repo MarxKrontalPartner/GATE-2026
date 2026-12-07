@@ -78,7 +78,7 @@ export class OfflineWriteError extends Error {
       `Keine Verbindung zum Server: ${resource} kann offline nicht ` +
       `${operation === 'delete' ? 'gelöscht' : operation === 'create' ? 'angelegt' : 'geändert'} werden. ` +
       'Offline können nur Untersuchungen (Rückprallhammer, Kernbohrung, Rissbreitenmessung, ' +
-      'Chloridanalyse, Druckfestigkeitsprüfung) angelegt und bearbeitet werden.',
+      'Chloridanalyse, Druckfestigkeitsprüfung) angelegt, bearbeitet und gelöscht werden.',
     );
     this.name = 'OfflineWriteError';
   }
