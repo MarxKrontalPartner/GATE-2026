@@ -121,11 +121,12 @@ import SyncConflictNotice from '@/components/bwd/SyncConflictNotice.vue';
 import UntersuchungsImageCard from '@/components/bwd/media/UntersuchungsImageCard.vue';
 import { useUntersuchungenStore } from '@/store/bwd/UntersuchungsverfahrenStore';
 import { apiConnector } from '@/utils/ApiConnector';
-import { getLocal, localMode } from '@/repositories/localDomainRepository';
+import { getLocal, localMode, updateLocal } from '@/repositories/localDomainRepository';
 import { isServerOnline, OfflineWriteError } from '@/services/connectivity';
 import { loadPersonReferences } from '@/services/personReferenceData';
 import { syncResource } from '@/services/syncService';
 import { coreCreationState } from '@/utils/kernbohrungCoreWorkflow';
+import { shouldSaveKernbohrungLocally } from '@/utils/kernbohrungSaveRouting';
 import { getErrorMessage } from '@/utils/errors';
 import { kernbohrungPatch, toKernbohrungDraft, validateKernbohrungDraft, kernbohrungPersistenceDifferences } from '@/types/kernbohrung';
 import type { KernbohrungDraft } from '@/types/kernbohrung';
@@ -261,7 +262,16 @@ async function saveChanges() {
     const investigationId = Number(currentUntersuchung.value.id);
     // Snapshot the typed values before the store replaces the current record.
     const requested = JSON.parse(JSON.stringify(draft.value)) as KernbohrungDraft;
-    await store.updateUntersuchung(investigationId, 'kernbohrung', kernbohrungPatch(requested));
+    // When the user edits measurements in the Tauri app, persist them to the
+    // same local SQLite database used for the read-back, even if Django is up.
+    // The local repository also records pending changes for a later sync.
+    // Bearbeiter links are currently server-only: preserve the old online
+    // workflow for actual changes to those links.
+    if (shouldSaveKernbohrungLocally(localMode(), changedBearbeiter)) {
+      await updateLocal('Kernbohrung', investigationId, kernbohrungPatch(requested));
+    } else {
+      await store.updateUntersuchung(investigationId, 'kernbohrung', kernbohrungPatch(requested));
+    }
     // Verify a fresh read from SQLite instead of trusting an old Pinia object.
     const fresh = await apiConnector.BWD.fetchUntersuchungDetailData(
       investigationId, 'kernbohrung', 'VorOrtUntersuchung'
