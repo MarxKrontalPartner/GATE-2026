@@ -10,6 +10,8 @@ import { API_BASE_URL } from '@/config/apiBase';
 
 const ACCESS_KEY = 'auth.access';
 const REFRESH_KEY = 'auth.refresh';
+const LAST_ONLINE_AUTH_KEY = 'auth.lastOnlineAuthAt';
+export const OFFLINE_SESSION_WINDOW_MS = 12 * 60 * 60 * 1000;
 const AUTH_URL = `${API_BASE_URL}/auth/`;
 
 interface TokenPair { access: string; refresh: string }
@@ -34,6 +36,12 @@ function write(key: string, value: string | null) {
 function store(tokens: TokenPair | null) {
   write(ACCESS_KEY, tokens?.access ?? null);
   write(REFRESH_KEY, tokens?.refresh ?? null);
+
+  // Called after successful online login/refresh, or when clearing tokens.
+  write(
+    LAST_ONLINE_AUTH_KEY,
+    tokens ? String(Date.now()) : null,
+  );
 }
 
 /** The unpatched fetch, so auth requests never go through the token handling. */
@@ -53,6 +61,33 @@ async function postAuth(path: string, body: unknown): Promise<Response> {
 
 export function isLoggedIn(): boolean {
   return read(REFRESH_KEY) !== null;
+}
+
+export function isOfflineSessionValid(now = Date.now()): boolean {
+
+
+  if (!isLoggedIn()) return false;
+
+  const stored = read(LAST_ONLINE_AUTH_KEY);
+  if (stored === null || stored.trim() === '') return false;
+
+  const lastOnlineAuth = Number(stored);
+
+  return (
+    Number.isFinite(lastOnlineAuth) &&
+    lastOnlineAuth > 0 &&
+    lastOnlineAuth <= now &&
+    now - lastOnlineAuth < OFFLINE_SESSION_WINDOW_MS
+  );
+
+}
+export async function ensureSession(): Promise<boolean> {
+  if (!isLoggedIn()) return false;
+  if (isOfflineSessionValid()) return true;
+
+  // An expired offline window requires successful online authentication.
+  const fresh = await refreshAccess();
+  return fresh !== null;
 }
 
 let refreshing: Promise<string | null> | null = null;

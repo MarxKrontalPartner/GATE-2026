@@ -46,6 +46,12 @@ describe('authentication: login and logout', () => {
         expect(storage.get('auth.access')).toBe('test-access');
         expect(storage.get('auth.refresh')).toBe('test-refresh');
 
+        const lastOnlineAuth = Number(storage.get('auth.lastOnlineAuthAt'));
+        expect(Number.isFinite(lastOnlineAuth)).toBe(true);
+        expect(lastOnlineAuth).toBeGreaterThan(0);
+        expect(lastOnlineAuth).toBeLessThanOrEqual(Date.now());
+        expect(auth.isOfflineSessionValid()).toBe(true);
+
         const [url, options] = fetchMock.mock.calls[0]!;
         expect(String(url)).toMatch(/\/auth\/token\/$/);
         expect(options.method).toBe('POST');
@@ -312,5 +318,97 @@ describe('authentication: login and logout', () => {
         expect(storage.get('auth.access')).toBe('fresh-access');
         expect(storage.get('auth.refresh')).toBe('fresh-refresh');
         expect(onLoggedOut).not.toHaveBeenCalled();
+    });
+
+    it('allows offline access before 12 hours but not at the deadline', async () => {
+        const lastOnlineAuth = Date.UTC(2026, 11, 7, 8);
+        storage.set('auth.refresh', 'test-refresh');
+        storage.set('auth.lastOnlineAuthAt', String(lastOnlineAuth));
+
+        const auth = await import('@/services/auth');
+        const deadline = lastOnlineAuth + 12 * 60 * 60 * 1000;
+
+        expect(auth.isOfflineSessionValid(deadline - 1)).toBe(true);
+        expect(auth.isOfflineSessionValid(deadline)).toBe(false);
+        expect(auth.isOfflineSessionValid(deadline + 1)).toBe(false);
+
+        // Checking validity must not delete saved authentication data.
+        expect(storage.get('auth.refresh')).toBe('test-refresh');
+    });
+
+    it('rejects missing invalid or future offline authentication timestamps', async () => {
+        const now = Date.UTC(2026, 11, 7, 8);
+        storage.set('auth.refresh', 'test-refresh');
+
+        const auth = await import('@/services/auth');
+
+        expect(auth.isOfflineSessionValid(now)).toBe(false);
+
+        for (const timestamp of ['', 'invalid', 'Infinity', '-1', String(now + 1)]) {
+            storage.set('auth.lastOnlineAuthAt', timestamp);
+            expect(auth.isOfflineSessionValid(now)).toBe(false);
+        }
+
+        storage.set('auth.lastOnlineAuthAt', String(now));
+        storage.delete('auth.refresh');
+
+        expect(auth.isOfflineSessionValid(now)).toBe(false);
+    });
+
+    it('allows a valid offline session without contacting the server', async () => {
+        storage.set('auth.refresh', 'test-refresh');
+        storage.set('auth.lastOnlineAuthAt', String(Date.now()));
+
+        const auth = await import('@/services/auth');
+
+        expect(await auth.ensureSession()).toBe(true);
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('renews an expired offline window after successful online refresh', async () => {
+        const auth = await import('@/services/auth');
+
+        storage.set('auth.access', 'old-access');
+        storage.set('auth.refresh', 'old-refresh');
+        storage.set(
+            'auth.lastOnlineAuthAt',
+            String(Date.now() - auth.OFFLINE_SESSION_WINDOW_MS - 1000),
+        );
+
+        fetchMock.mockResolvedValueOnce(
+            new Response(
+                JSON.stringify({
+                    access: 'fresh-access',
+                    refresh: 'fresh-refresh',
+                }),
+                { status: 200 },
+            ),
+        );
+
+        expect(await auth.ensureSession()).toBe(true);
+        expect(auth.isOfflineSessionValid()).toBe(true);
+        expect(storage.get('auth.access')).toBe('fresh-access');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(String(fetchMock.mock.calls[0]![0])).toMatch(
+            /\/auth\/token\/refresh\/$/,
+        );
+    });
+
+    it('denies access after the offline window expires when refresh is unavailable', async () => {
+        const auth = await import('@/services/auth');
+        const previousTimestamp = String(
+            Date.now() - auth.OFFLINE_SESSION_WINDOW_MS - 1000,
+        );
+
+        storage.set('auth.access', 'old-access');
+        storage.set('auth.refresh', 'old-refresh');
+        storage.set('auth.lastOnlineAuthAt', previousTimestamp);
+        fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+        expect(await auth.ensureSession()).toBe(false);
+
+        // A failed refresh must not extend the offline window.
+        expect(storage.get('auth.lastOnlineAuthAt')).toBe(previousTimestamp);
+        expect(auth.isOfflineSessionValid()).toBe(false);
     });
 });

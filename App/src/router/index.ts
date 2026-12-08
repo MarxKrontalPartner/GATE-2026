@@ -1,7 +1,7 @@
 import SideDrawerBwd from '@/components/bwd/SideDrawer.vue';
 import SideDrawerProjektauswahl from '@/components/projektauswahl/SideDrawer.vue';
 import { replaceLettersWithUmlauts, replaceWithDisplayName } from '@/utils/StringSanitizers';
-import { isLoggedIn } from '@/services/auth';
+import { ensureSession } from '@/services/auth';
 import { createRouter, createWebHistory } from 'vue-router';
 
 
@@ -13,10 +13,10 @@ const router = createRouter({
   },
   routes: [
     {
-  path: '/login',
-  name: 'login',
-  component: () => import('@/views/LoginView.vue')
-  }, 
+      path: '/login',
+      name: 'login',
+      component: () => import('@/views/LoginView.vue')
+    },
     {
       path: '/',
       name: 'index',
@@ -73,29 +73,35 @@ const router = createRouter({
   ]
 })
 
-// Every page except the login page needs a login.
-// The stored tokens count as logged in, so the app also opens offline.
-router.beforeEach((to) => {
-  const loggedIn = isLoggedIn();
-  if (to.name !== 'login' && !loggedIn) {
-    return { name: 'login', query: to.fullPath !== '/' ? { redirect: to.fullPath } : {} };
+// Protected pages require a valid offline window or successful online refresh.
+router.beforeEach(async (to) => {
+  const sessionValid = await ensureSession();
+
+  if (to.name !== 'login' && !sessionValid) {
+    return {
+      name: 'login',
+      query: to.fullPath !== '/' ? { redirect: to.fullPath } : {},
+    };
   }
-  if (to.name === 'login' && loggedIn) {
+
+  if (to.name === 'login' && sessionValid) {
     return { name: 'index' };
   }
-});
 
-router.beforeEach(async (to) => {
-  // Set title of the document
+});
+router.beforeEach((to) => {
   let destinationTitle = to.path.split('/').pop();
+
   if (!destinationTitle) {
     document.title = 'MKP Diagnostik';
   } else {
-    destinationTitle = destinationTitle.charAt(0).toUpperCase() + destinationTitle.slice(1);
+    destinationTitle =
+      destinationTitle.charAt(0).toUpperCase() +
+      destinationTitle.slice(1);
+
     destinationTitle = replaceLettersWithUmlauts(destinationTitle);
     destinationTitle = replaceWithDisplayName(destinationTitle);
     document.title = destinationTitle + ' - MKP Diagnostik';
   }
 });
-
 export default router
