@@ -27,6 +27,7 @@ describe('authentication: login and logout', () => {
     });
 
     afterEach(() => {
+        vi.useRealTimers();
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
     });
@@ -320,13 +321,13 @@ describe('authentication: login and logout', () => {
         expect(onLoggedOut).not.toHaveBeenCalled();
     });
 
-    it('allows offline access before 12 hours but not at the deadline', async () => {
+    it('allows offline access before 8 hours but not at the deadline', async () => {
         const lastOnlineAuth = Date.UTC(2026, 11, 7, 8);
         storage.set('auth.refresh', 'test-refresh');
         storage.set('auth.lastOnlineAuthAt', String(lastOnlineAuth));
 
         const auth = await import('@/services/auth');
-        const deadline = lastOnlineAuth + 12 * 60 * 60 * 1000;
+        const deadline = lastOnlineAuth + auth.OFFLINE_SESSION_WINDOW_MS;
 
         expect(auth.isOfflineSessionValid(deadline - 1)).toBe(true);
         expect(auth.isOfflineSessionValid(deadline)).toBe(false);
@@ -410,5 +411,84 @@ describe('authentication: login and logout', () => {
         // A failed refresh must not extend the offline window.
         expect(storage.get('auth.lastOnlineAuthAt')).toBe(previousTimestamp);
         expect(auth.isOfflineSessionValid()).toBe(false);
+    });
+
+    function accessFor(subject: string): string {
+        return `header.${btoa(JSON.stringify({ sub: subject }))}.signature`;
+    }
+
+    it('does not replace the draft owner session with a different account', async () => {
+        storage.set('auth.access', accessFor('engineer-a'));
+        storage.set('auth.refresh', 'original-refresh');
+        const auth = await import('@/services/auth');
+        fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+            access: accessFor('engineer-b'), refresh: 'different-refresh',
+        }), { status: 200 }));
+
+        await expect(auth.login('other-user', 'password', auth.getSessionSubject()))
+            .rejects.toThrow('bisherigen Benutzerkonto');
+        expect(storage.get('auth.refresh')).toBe('original-refresh');
+        expect(auth.getSessionSubject()).toBe('engineer-a');
+    });
+
+    it('can reauthenticate the same draft owner after a rejected refresh', async () => {
+        storage.set('auth.access', accessFor('engineer-a'));
+        storage.set('auth.refresh', 'expired-refresh');
+        const auth = await import('@/services/auth');
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 401 }));
+        expect(await auth.ensureSession()).toBe(false);
+        expect(auth.getSessionSubject()).toBe('engineer-a');
+
+        fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+            access: accessFor('engineer-a'), refresh: 'new-refresh',
+        }), { status: 200 }));
+        await auth.login('same-user', 'password', auth.getSessionSubject());
+        expect(auth.isOfflineSessionValid()).toBe(true);
+        expect(storage.get('auth.refresh')).toBe('new-refresh');
+    });
+
+    it('does not unlock an unidentified mounted draft', async () => {
+        const auth = await import('@/services/auth');
+        fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+            access: accessFor('engineer-a'), refresh: 'new-refresh',
+        }), { status: 200 }));
+        await expect(auth.login('user', 'password', null))
+            .rejects.toThrow('bisherigen Benutzerkonto');
+        expect(storage.size).toBe(0);
+    });
+
+    it('bounds a stalled refresh and keeps the previous offline deadline', async () => {
+        vi.useFakeTimers();
+        storage.set('auth.access', 'old-access');
+        storage.set('auth.refresh', 'old-refresh');
+        storage.set('auth.lastOnlineAuthAt', '1');
+        fetchMock.mockImplementationOnce((_url, options: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+                options.signal!.addEventListener('abort', () => reject(new Error('aborted')));
+            }),
+        );
+        const auth = await import('@/services/auth');
+        const pending = auth.ensureSession();
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(await pending).toBe(false);
+        expect(storage.get('auth.lastOnlineAuthAt')).toBe('1');
+        expect(storage.get('auth.refresh')).toBe('old-refresh');
+    });
+
+    it('does not let an old expiry check reject a successful newer login', async () => {
+        storage.set('auth.access', 'old-access');
+        storage.set('auth.refresh', 'old-refresh');
+        storage.set('auth.lastOnlineAuthAt', '1');
+        let finish!: (response: Response) => void;
+        fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+        const auth = await import('@/services/auth');
+        const pending = auth.ensureSession();
+        fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+            access: accessFor('engineer-a'), refresh: 'new-refresh',
+        }), { status: 200 }));
+        await auth.login('user', 'password');
+        finish(new Response(null, { status: 401 }));
+        expect(await pending).toBe(true);
+        expect(storage.get('auth.refresh')).toBe('new-refresh');
     });
 });

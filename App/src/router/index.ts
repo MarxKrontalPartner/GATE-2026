@@ -2,6 +2,7 @@ import SideDrawerBwd from '@/components/bwd/SideDrawer.vue';
 import SideDrawerProjektauswahl from '@/components/projektauswahl/SideDrawer.vue';
 import { replaceLettersWithUmlauts, replaceWithDisplayName } from '@/utils/StringSanitizers';
 import { ensureSession } from '@/services/auth';
+import { sessionLocked } from '@/services/sessionLock';
 import { createRouter, createWebHistory } from 'vue-router';
 
 
@@ -73,21 +74,35 @@ const router = createRouter({
   ]
 })
 
-// Protected pages require a valid offline window or successful online refresh.
-router.beforeEach(async (to) => {
+// Keep an open form mounted when its session expires during navigation.
+router.beforeEach(async (to, from) => {
   const sessionValid = await ensureSession();
 
-  if (to.name !== 'login' && !sessionValid) {
-    return {
-      name: 'login',
-      query: to.fullPath !== '/' ? { redirect: to.fullPath } : {},
-    };
+  if (to.name === 'login') {
+    sessionLocked.value = false;
+    if (sessionValid) return { name: 'index' };
+    return;
   }
 
-  if (to.name === 'login' && sessionValid) {
-    return { name: 'index' };
+  if (sessionValid) {
+    sessionLocked.value = false;
+    return;
   }
 
+  const hasOpenProtectedPage =
+    from.matched.length > 0 &&
+    from.name !== undefined &&
+    from.name !== 'login';
+
+  if (hasOpenProtectedPage) {
+    sessionLocked.value = true;
+    return false;
+  }
+
+  return {
+    name: 'login',
+    query: to.fullPath !== '/' ? { redirect: to.fullPath } : {},
+  };
 });
 router.beforeEach((to) => {
   let destinationTitle = to.path.split('/').pop();

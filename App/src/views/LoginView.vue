@@ -4,7 +4,10 @@ import { useRoute, useRouter } from 'vue-router';
 import type { SubmitEventPromise } from 'vuetify';
 import { mdiEye, mdiEyeOff, mdiLockOutline, mdiAccountOutline } from '@mdi/js';
 import MKPLogo from '@/assets/mkp/MKP_Logo_Webseite.svg';
-import { login } from '@/services/auth';
+import { getSessionSubject, login } from '@/services/auth';
+
+const props = defineProps<{ embedded?: boolean }>();
+const emit = defineEmits<{ authenticated: [] }>();
 
 const route = useRoute();
 const router = useRouter();
@@ -22,8 +25,16 @@ async function submit(event: SubmitEventPromise) {
   loading.value = true;
   error.value = null;
   try {
-    await login(username.value.trim(), password.value);
+    await login(
+      username.value.trim(),
+      password.value,
+      props.embedded ? getSessionSubject() : undefined,
+    );
     password.value = '';
+    if (props.embedded) {
+      emit('authenticated');
+      return;
+    }
     const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
       ? route.query.redirect : '/';
     await router.replace(redirect);
