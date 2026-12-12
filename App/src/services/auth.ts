@@ -10,9 +10,31 @@ import { API_BASE_URL } from '@/config/apiBase';
 
 const ACCESS_KEY = 'auth.access';
 const REFRESH_KEY = 'auth.refresh';
+const LAST_ONLINE_AUTH_KEY = 'auth.lastOnlineAuthAt';
+export const OFFLINE_SESSION_WINDOW_MS = 8 * 60 * 60 * 1000;
 const AUTH_URL = `${API_BASE_URL}/auth/`;
 
 interface TokenPair { access: string; refresh: string }
+
+// Used only to keep a mounted draft with the same account, not to verify JWTs.
+function tokenSubject(token: string | null): string | null {
+  try {
+    const part = token?.split('.')[1];
+    if (!part) return null;
+    const base64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    const claims = JSON.parse(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')));
+    return typeof claims.sub === 'string' && claims.sub ? claims.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+// Retained after a rejected refresh so the open form can require the same user.
+let sessionSubject = tokenSubject(read(ACCESS_KEY));
+
+export function getSessionSubject(): string | null {
+  return sessionSubject;
+}
 
 function read(key: string): string | null {
   try {
@@ -32,27 +54,64 @@ function write(key: string, value: string | null) {
 }
 
 function store(tokens: TokenPair | null) {
+  if (tokens) sessionSubject = tokenSubject(tokens.access);
   write(ACCESS_KEY, tokens?.access ?? null);
   write(REFRESH_KEY, tokens?.refresh ?? null);
+
+  // Called after successful online login/refresh, or when clearing tokens.
+  write(
+    LAST_ONLINE_AUTH_KEY,
+    tokens ? String(Date.now()) : null,
+  );
 }
 
 /** The unpatched fetch, so auth requests never go through the token handling. */
 const plainFetch: typeof window.fetch = window.fetch.bind(window);
 
 async function postAuth(path: string, body: unknown): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
     return await plainFetch(`${AUTH_URL}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: controller.signal,
     });
   } catch {
     throw new Error('Der Server ist nicht erreichbar.');
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
 export function isLoggedIn(): boolean {
   return read(REFRESH_KEY) !== null;
+}
+
+export function isOfflineSessionValid(now = Date.now()): boolean {
+  if (!isLoggedIn()) return false;
+
+  const stored = read(LAST_ONLINE_AUTH_KEY);
+  if (stored === null || stored.trim() === '') return false;
+
+  const lastOnlineAuth = Number(stored);
+
+  return (
+    Number.isFinite(lastOnlineAuth) &&
+    lastOnlineAuth > 0 &&
+    lastOnlineAuth <= now &&
+    now - lastOnlineAuth < OFFLINE_SESSION_WINDOW_MS
+  );
+}
+export async function ensureSession(): Promise<boolean> {
+  if (!isLoggedIn()) return false;
+  if (isOfflineSessionValid()) return true;
+
+  // An expired offline window requires successful online authentication.
+  await refreshAccess();
+  // Login/logout may have changed the session while refresh was in flight.
+  return isOfflineSessionValid();
 }
 
 let refreshing: Promise<string | null> | null = null;
@@ -69,12 +128,20 @@ function startNewSession() {
   refreshing = null; // a later 401 must not wait for the old session's refresh
 }
 
-export async function login(username: string, password: string): Promise<void> {
+export async function login(
+  username: string,
+  password: string,
+  expectedSubject?: string | null,
+): Promise<void> {
   const res = await postAuth('token/', { username, password });
   if (res.status === 401) throw new Error('Benutzername oder Passwort ist falsch.');
   if (res.status === 400) throw new Error('Bitte Benutzername und Passwort eingeben.');
   if (!res.ok) throw new Error(`Anmeldung fehlgeschlagen (HTTP ${res.status}).`);
   const tokens: TokenPair = await res.json();
+  if (expectedSubject !== undefined &&
+      (!expectedSubject || tokenSubject(tokens.access) !== expectedSubject)) {
+    throw new Error('Bitte melden Sie sich mit dem bisherigen Benutzerkonto an.');
+  }
   startNewSession();
   store(tokens);
 }
@@ -84,6 +151,7 @@ export async function logout(): Promise<void> {
   const refresh = read(REFRESH_KEY);
   startNewSession();
   store(null);
+  sessionSubject = null;
   if (refresh) {
     try {
       await postAuth('logout/', { refresh });

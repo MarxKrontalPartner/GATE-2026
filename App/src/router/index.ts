@@ -1,7 +1,8 @@
 import SideDrawerBwd from '@/components/bwd/SideDrawer.vue';
 import SideDrawerProjektauswahl from '@/components/projektauswahl/SideDrawer.vue';
 import { replaceLettersWithUmlauts, replaceWithDisplayName } from '@/utils/StringSanitizers';
-import { isLoggedIn } from '@/services/auth';
+import { ensureSession } from '@/services/auth';
+import { sessionLocked } from '@/services/sessionLock';
 import { createRouter, createWebHistory } from 'vue-router';
 
 
@@ -13,10 +14,10 @@ const router = createRouter({
   },
   routes: [
     {
-  path: '/login',
-  name: 'login',
-  component: () => import('@/views/LoginView.vue')
-  }, 
+      path: '/login',
+      name: 'login',
+      component: () => import('@/views/LoginView.vue')
+    },
     {
       path: '/',
       name: 'index',
@@ -73,29 +74,49 @@ const router = createRouter({
   ]
 })
 
-// Every page except the login page needs a login.
-// The stored tokens count as logged in, so the app also opens offline.
-router.beforeEach((to) => {
-  const loggedIn = isLoggedIn();
-  if (to.name !== 'login' && !loggedIn) {
-    return { name: 'login', query: to.fullPath !== '/' ? { redirect: to.fullPath } : {} };
-  }
-  if (to.name === 'login' && loggedIn) {
-    return { name: 'index' };
-  }
-});
+// Keep an open form mounted when its session expires during navigation.
+router.beforeEach(async (to, from) => {
+  const sessionValid = await ensureSession();
 
-router.beforeEach(async (to) => {
-  // Set title of the document
+  if (to.name === 'login') {
+    sessionLocked.value = false;
+    if (sessionValid) return { name: 'index' };
+    return;
+  }
+
+  if (sessionValid) {
+    sessionLocked.value = false;
+    return;
+  }
+
+  const hasOpenProtectedPage =
+    from.matched.length > 0 &&
+    from.name !== undefined &&
+    from.name !== 'login';
+
+  if (hasOpenProtectedPage) {
+    sessionLocked.value = true;
+    return false;
+  }
+
+  return {
+    name: 'login',
+    query: to.fullPath !== '/' ? { redirect: to.fullPath } : {},
+  };
+});
+router.beforeEach((to) => {
   let destinationTitle = to.path.split('/').pop();
+
   if (!destinationTitle) {
     document.title = 'MKP Diagnostik';
   } else {
-    destinationTitle = destinationTitle.charAt(0).toUpperCase() + destinationTitle.slice(1);
+    destinationTitle =
+      destinationTitle.charAt(0).toUpperCase() +
+      destinationTitle.slice(1);
+
     destinationTitle = replaceLettersWithUmlauts(destinationTitle);
     destinationTitle = replaceWithDisplayName(destinationTitle);
     document.title = destinationTitle + ' - MKP Diagnostik';
   }
 });
-
 export default router
