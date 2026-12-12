@@ -1,14 +1,7 @@
-/**
- * In native Tauri mode, measurement edits must be written to the same local
- * SQLite database from which the form reads and verifies the record.
- *
- * Bearbeiter links are not part of the current offline synchronization
- * contract, so changing those links must retain the existing server-backed
- * path until there is explicit reference-data/association synchronization.
- */
-export function shouldSaveKernbohrungLocally(
-  nativeTauri: boolean,
-  bearbeiterChanged: boolean,
+/** Legacy routing for methods outside the local-first prototype.
+ * Pending positive-ID edits are checked separately by the connector. */
+export function shouldSaveDiagnosticLocally(
+  nativeTauri: boolean, offlineEditable: boolean, serverReachable: boolean, id?: number,
 ): boolean {
-  return nativeTauri && !bearbeiterChanged;
+  return nativeTauri && offlineEditable && (!serverReachable || (id !== undefined && id < 0));
 }

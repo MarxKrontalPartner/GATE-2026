@@ -25,6 +25,7 @@ pub fn run() {
             commands::local_data::local_import,
             commands::local_data::local_import_links,
             commands::local_data::local_mirror,
+            commands::local_data::local_pending_reason,
             commands::local_data::local_save_media,
             commands::local_data::local_attach_media,
             commands::local_data::local_read_media,

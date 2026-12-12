@@ -265,7 +265,7 @@ import { useBauwerkStore } from '@/store/BauwerkStore';
 import { useFeedbackStore } from '@/store/FeedbackStore';
 import type { IProjekt, IUntersuchungsstelle } from '@/types/apiInterfaces';
 import { apiConnector } from '@/utils/ApiConnector';
-import { getErrorMessage } from '@/utils/errors';
+import { ServerSavedLocalMirrorError, getErrorMessage } from '@/utils/errors';
 import { getMethodRouteSlug } from '@/utils/UntersuchungsverfahrenRegistry';
 
 interface ProcedureProgress {
@@ -299,7 +299,7 @@ const activeProjektId = computed<number | null>(() => {
 });
 const requestedStelleId = computed<number | null>(() => {
   const value = Number(route.query.stelle);
-  return route.query.stelle && Number.isSafeInteger(value) && value > 0 ? value : null;
+  return route.query.stelle && Number.isSafeInteger(value) && value !== 0 ? value : null;
 });
 
 const bauwerkName = computed(() => bauwerkStore.selectedBauwerk?.bezeichnung ?? 'Bauwerk');
@@ -339,7 +339,7 @@ const visibleMethodList = computed(() => {
   const ids = new Set(filteredUntersuchungsstellen.value.map(stelle => stelle.id));
   return methods.value.filter(method => {
     const stelleId = (method as UntersuchungsstelleMethodItem & { untersuchungsstelle?: number | null }).untersuchungsstelle;
-    return ids.has(stelleId ?? -1);
+    return stelleId != null && ids.has(stelleId);
   });
 });
 const bauwerkProgress = computed(() => toProgress(visibleMethodList.value));
@@ -519,6 +519,7 @@ async function saveUntersuchungsstelle() {
     closeDialog();
     await loadStructure();
   } catch (e) {
+    if (e instanceof ServerSavedLocalMirrorError) closeDialog();
     feedbackStore.addError(getErrorMessage(e, 'Untersuchungsstelle konnte nicht gespeichert werden'), 'Speichern');
   } finally {
     saving.value = false;
@@ -534,8 +535,8 @@ const deleteMethodCount = computed(() =>
   nodeToDelete.value ? (methodsByStelle.value.get(nodeToDelete.value.id)?.length ?? 0) : 0,
 );
 
-function requestDelete(item: IUntersuchungsstelle) {
-  nodeToDelete.value = item;
+function requestDelete(_item: IUntersuchungsstelle) {
+  feedbackStore.addError('Das Löschen von Untersuchungsstellen ist bis zur Integration der Lösch-Synchronisierung deaktiviert.', 'Löschen');
 }
 
 async function confirmDelete() {

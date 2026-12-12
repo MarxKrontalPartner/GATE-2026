@@ -55,8 +55,9 @@ export async function getDashboardSnapshot(): Promise<DashboardSnapshot> {
   };
 }
 
-export async function recordDownloadedBauwerke(records: IBauwerk[]): Promise<void> {
-  if (isTauri() && records.length) await invoke('dashboard_record_baselines', { bauwerke: records });
+export async function recordDownloadedBauwerke(records: IBauwerk[]): Promise<number> {
+  if (isTauri() && records.length) return invoke<number>('dashboard_record_baselines', { bauwerke: records });
+  return 0;
 }
 
 const BAUWERK_URL = `${API_BASE_URL}/assetverwaltung/bauwerk/`;

@@ -73,3 +73,8 @@ describe('Kernbohrung persistence read-back', () => {
     ]);
   });
 });
+
+it('accepts a temporary local Stelle ID without relaxing Bauwerk/Projekt IDs', () => {
+  expect(buildInvestigationCreatePayload({ bauwerkId: 1, projektId: 2, stelleId: -1,
+    art: 'VorOrtUntersuchung', method: 'kernbohrung', datum: '2026-12-07' })).toMatchObject({ untersuchungsstelle: -1 });
+});

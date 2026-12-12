@@ -3,8 +3,8 @@ import { coreCreationState } from '@/utils/kernbohrungCoreWorkflow';
 
 describe('Kernbohrung Bohrkern creation preconditions', () => {
   it('distinguishes a new offline Kernbohrung from an unsaved form', () => {
-    expect(coreCreationState(-1)).toBe('needs-sync');
-    expect(coreCreationState(-23)).toBe('needs-sync');
+    expect(coreCreationState(-1)).toBe('ready');
+    expect(coreCreationState(-23)).toBe('ready');
     expect(coreCreationState(0)).toBe('missing-investigation');
     expect(coreCreationState(undefined)).toBe('missing-investigation');
     expect(coreCreationState('')).toBe('missing-investigation');

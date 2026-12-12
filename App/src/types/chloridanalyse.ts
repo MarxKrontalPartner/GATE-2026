@@ -41,13 +41,13 @@ export function toChloridanalyseDraft(record: Record<string, unknown>): Chlorida
     luftfeuchte: numericOrNull(record.luftfeuchte),
     abgeschlossen: record.abgeschlossen === true,
     bearbeiter: idList(record.bearbeiter),
-    probe: positiveIdOrNull(record.probe),
+    probe: numericOrNull(record.probe) !== null && Number.isSafeInteger(Number(record.probe)) && Number(record.probe) !== 0 ? Number(record.probe) : null,
     pruefstelle: String(record.pruefstelle ?? ''),
     analyseverfahren: (ALLOWED_METHODS.includes(method) ? method : '') as ChloridAnalyseverfahren,
     chloridgehaltZement: numericOrNull(record.chloridgehaltZement),
     zementgehaltAnnahme: numericOrNull(record.zementgehaltAnnahme),
     grenzwertUeberschritten: nullableBool(record.grenzwertUeberschritten),
-    pruefberichte: idList(record.pruefberichte),
+    pruefberichte: Array.isArray(record.pruefberichte) ? [...new Set(record.pruefberichte.map(numericOrNull).filter((id): id is number => id !== null && Number.isSafeInteger(id) && id !== 0))] : [],
   };
 }
 
@@ -73,7 +73,7 @@ export function validateChloridanalyseDraft(draft: ChloridanalyseDraft): string 
   if (draft.lufttemperatur !== null && !Number.isFinite(draft.lufttemperatur)) {
     return 'Bitte eine gültige Lufttemperatur eingeben.';
   }
-  if (draft.probe !== null && (!Number.isSafeInteger(draft.probe) || draft.probe < 1)) {
+  if (draft.probe !== null && (!Number.isSafeInteger(draft.probe) || draft.probe === 0)) {
     return 'Bitte eine gültige Probe wählen.';
   }
   return null;

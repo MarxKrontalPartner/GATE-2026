@@ -45,7 +45,8 @@
           <h2 id="gate-bauwerke-heading">Bauwerksliste</h2>
           <p>Aktive Bauwerke und archivierte Bauwerke getrennt anzeigen.</p>
         </div>
-        <BauwerkCreateCard compact />
+        <BauwerkCreateCard compact :server-available="dashboard.serverState === 'available'"
+          @created="onBauwerkCreated" />
       </div>
       <div class="gate-dashboard-filters">
         <div class="gate-dashboard-filters__tabs" role="group" aria-label="Archivfilter">
@@ -81,7 +82,7 @@
   </div>
 </template>
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { mdiMagnify } from '@mdi/js';
 import { useDashboardStore } from '@/store/DashboardStore';
@@ -192,32 +193,15 @@ async function onPrepared() {
   await Promise.allSettled([dashboard.loadLocal(), bauwerkStore.setBauwerkList(), refreshProjektList()]);
   await dashboard.checkForUpdates();
 }
-function onConnectionChange() {
-  dashboard.online = navigator.onLine;
-  void dashboard.checkServerAvailability();
+async function onBauwerkCreated() {
+  // The new Bauwerk and its project references may now be mirrored locally.
+  await Promise.allSettled([dashboard.loadLocal(), refreshProjektList()]);
+  await dashboard.checkForUpdates();
 }
-function onFocus() { void dashboard.checkServerAvailability(); }
-let timer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
-  // Register monitoring immediately, even when the server catalog request
-  // is slow or unavailable. Django reachability and browser Wi-Fi are separate.
-  window.addEventListener('online', onConnectionChange);
-  window.addEventListener('offline', onConnectionChange);
-  window.addEventListener('focus', onFocus);
-  timer = setInterval(() => { void dashboard.checkServerAvailability(); }, 15_000);
-
   void dashboard.checkServerAvailability();
-  void Promise.allSettled([
-    dashboard.loadLocal(), bauwerkStore.setBauwerkList(), refreshProjektList(),
-  ]);
-  // Never await the catalog request before starting the connectivity monitor.
+  void Promise.allSettled([dashboard.loadLocal(), bauwerkStore.setBauwerkList(), refreshProjektList()]);
   void dashboard.checkForUpdates();
-});
-onBeforeUnmount(() => {
-  window.removeEventListener('online', onConnectionChange);
-  window.removeEventListener('offline', onConnectionChange);
-  window.removeEventListener('focus', onFocus);
-  if (timer) clearInterval(timer);
 });
 watch(() => bauwerkStore.bauwerke, () => { void dashboard.loadLocal(); });
 </script>

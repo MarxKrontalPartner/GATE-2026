@@ -19,19 +19,28 @@ fn decode(text: &str) -> Result<Vec<u8>, String> {
     STANDARD.decode(text).map_err(|e| e.to_string())
 }
 fn extension(mime: &str) -> &'static str {
-    match mime { "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp", "application/pdf" => "pdf", "video/mp4" => "mp4", "text/plain" => "txt", _ => "bin" }
+    match mime { "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp", "image/gif" => "gif", "image/bmp" => "bmp", "image/heic" | "image/heif" => "heic", "image/tiff" => "tiff", "application/pdf" => "pdf", "video/mp4" => "mp4", "text/plain" => "txt", _ => "bin" }
 }
 
 pub async fn save(app: &tauri::AppHandle, db: &ClientDb, metadata: Value, content_base64: String, mime: String) -> Result<Value,String> {
+    let mut data = metadata.as_object().ok_or("Expected media metadata object")?.clone();
+    let attachment = data.remove("attachment_field").and_then(|v| v.as_str().map(str::to_owned));
+    eprintln!("[GATE media] Rust local_save_media: decode");
     let bytes = decode(&content_base64)?;
+    if bytes.is_empty() { return Err("Datei ist leer".into()); }
     let filename = format!("{}.{}", Uuid::new_v4(), extension(&mime));
     let filepath = media_dir(app)?.join(&filename);
-    fs::write(&filepath, &bytes).map_err(|e| e.to_string())?;
-    let mut data = metadata.as_object().ok_or("Expected media metadata object")?.clone();
+    fs::write(&filepath, &bytes).map_err(|e| format!("Lokale Datei: {e}"))?;
+    eprintln!("[GATE media] Rust local_save_media: bytes written, saving database");
     data.insert("datei".into(), Value::String(format!("local-media/{filename}")));
     data.entry("hochgeladen_von").or_insert(Value::String("Offline client".into()));
-    let result = domain_repository::create(&db.0, domain_service::resource("Media")?, Value::Object(data)).await;
+    let result = if let Some(field) = attachment {
+        domain_repository::create_investigation_attachment(&db.0, Value::Object(data), &field).await
+    } else {
+        domain_repository::create(&db.0, domain_service::resource("Media")?, Value::Object(data)).await
+    };
     if result.is_err() { let _ = fs::remove_file(&filepath); }
+    eprintln!("[GATE media] Rust local_save_media: database {}", if result.is_ok() { "done" } else { "failed" });
     result
 }
 

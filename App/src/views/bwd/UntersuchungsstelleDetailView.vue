@@ -37,7 +37,7 @@
       <WorkspaceStelleFacts :stelle="stelle" :projekt="projekt" />
       <WorkspaceStelleMethods :stelle="stelle" :methods="methods" @created="onCreated" @open="openMethod" />
       <v-alert type="info" variant="tonal" class="gate-stelle-note">
-        Auf dem Tablet werden Änderungen lokal gespeichert. Der Upload zum Server erfolgt später über die Synchronisierung.
+        Untersuchungsstellen, Kernbohrung und Chloridanalyse werden immer lokal gespeichert. Die Übertragung auf den Server erfolgt nur über die Synchronisierung.
       </v-alert>
     </template>
     <WorkspaceStelleEditDialog v-if="stelle" :open="editing" :stelle="stelle" :saving="saving"

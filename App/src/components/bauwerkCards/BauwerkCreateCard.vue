@@ -1,30 +1,39 @@
 <template>
   <div v-if="compact">
-    <GateActionButton @click="openCreateNew()">Neues Bauwerk</GateActionButton>
+    <GateActionButton :disabled="!serverAvailable || saving" @click="openCreateNew()">Neues Bauwerk</GateActionButton>
+    <p v-if="!serverAvailable" class="text-caption text-medium-emphasis mt-1">Nur online verfügbar</p>
   </div>
   <BauwerkCardBase v-else class="px-3 py-2" :hover="false">
     <v-card-title class="px-1">
       <span class="text-body-1 font-weight-regular text-secondary">Neues Bauwerk anlegen</span>
     </v-card-title>
 
-    <GateActionButton @click="openCreateNew()">Neu</GateActionButton>
+    <GateActionButton :disabled="!serverAvailable || saving" @click="openCreateNew()">Neu</GateActionButton>
+    <p v-if="!serverAvailable" class="text-caption text-medium-emphasis mt-1">Nur online verfügbar</p>
 
   </BauwerkCardBase>
-  <DialogComponent class="gate-form" max-width="600" :show="showDialog" @update:modelValue="closeCreateNew()">
+  <DialogComponent class="gate-form" max-width="600" :show="showDialog" :persistent="saving" @update:modelValue="closeCreateNew()">
       <template #title>
         <span class="font-weight-regular text-secondary">Neues Bauwerk</span>
       </template>
       <template #text>
+        <v-alert v-if="!serverAvailable" type="warning" variant="tonal" class="mb-3">
+          Bauwerke können nur bei bestehender Serververbindung gespeichert werden.
+        </v-alert>
+        <v-alert v-if="formError" type="error" variant="tonal" class="mb-3">{{ formError }}</v-alert>
         <v-text-field
           class="text-secondary"
           v-model="bauwerkBezeichnung"
           label="Bauwerk Name"
           required
+          :disabled="saving"
           @keyup.enter="addBauwerk()"
         />
         <v-autocomplete
           v-model="selectedProjekte"
           :items="projektList"
+          :loading="loadingProjects"
+          :disabled="saving || loadingProjects"
           :item-title="(projekt: IProjekt) => `${projekt.projektnummer} ${projekt.name}`"
           item-value="id"
           label="Projekte"
@@ -34,6 +43,8 @@
           hint="Projekte werden im Django-Admin gepflegt"
           persistent-hint
         />
+        <GateActionButton v-if="!projectsReady && !loadingProjects" intent="secondary"
+          :disabled="!serverAvailable || saving" @click="loadProjects()">Projekte erneut laden</GateActionButton>
         <v-alert v-if="similarBauwerke.length > 0" type="warning" variant="tonal" density="compact" class="mt-4">
           {{ similarBauwerke.length > 1 ? "Ähnliche Bauwerke vorhanden" : "Ähnliches Bauwerk vorhanden" }}
           <ul>
@@ -44,29 +55,33 @@
         </v-alert>
       </template>
       <template #actions>
-        <GateActionButton @click="addBauwerk()">Bauwerk hinzufügen</GateActionButton>
+        <GateActionButton intent="quiet" :disabled="saving" @click="closeCreateNew()">Abbrechen</GateActionButton>
+        <GateActionButton :disabled="!serverAvailable || !projectsReady || loadingProjects || saving"
+          :loading="saving" @click="addBauwerk()">Bauwerk hinzufügen</GateActionButton>
       </template>
     </DialogComponent>
 </template>
 <script setup lang="ts">
-import { BAUWERKE_ENDPOINT } from "@/config/endpoints";
 import { computed, ref, type Ref } from "vue";
+import { createBauwerkOnline } from "@/services/bauwerkOnlineSaving";
 
 import BauwerkCardBase from "./BauwerkCardBase.vue";
 import { GateActionButton } from "@/components/common";
 import { DialogComponent } from "@/components/dialogs";
-import { useProjekte } from "@/composables/projekte";
-import { FeedbackType, useFeedbackStore } from "@/store/FeedbackStore";
+import { useFeedbackStore } from "@/store/FeedbackStore";
 import { apiConnector } from "@/utils/ApiConnector";
 import { getErrorMessage } from "@/utils/errors";
 import type { IBauwerk, IProjekt } from "@/types/apiInterfaces";
 import { useBauwerkStore } from "@/store/BauwerkStore";
 
 
-withDefaults(defineProps<{ compact?: boolean }>(), { compact: false });
+const props = withDefaults(defineProps<{ compact?: boolean; serverAvailable?: boolean }>(), {
+  compact: false, serverAvailable: true,
+});
+const emit = defineEmits<{ created: [] }>();
 
-const { bauwerke, setBauwerkList } = useBauwerkStore();
-const { projektList, refreshProjektList } = useProjekte();
+const bauwerkStore = useBauwerkStore();
+const projektList = ref<IProjekt[]>([]);
 
 
 const feedbackStore = useFeedbackStore();
@@ -76,56 +91,69 @@ const bauwerkBezeichnung: Ref<string> = ref("");
 const selectedProjekte: Ref<number[]> = ref([]);
 const similarBauwerke = computed(() => searchSimilar(bauwerkBezeichnung.value));
 
+const saving = ref(false);
+const loadingProjects = ref(false);
+const projectsReady = ref(false);
+const formError = ref('');
+
+async function loadProjects() {
+  if (loadingProjects.value || !props.serverAvailable) return;
+  loadingProjects.value = true;
+  projectsReady.value = false;
+  formError.value = '';
+  try {
+    const projects = await apiConnector.getServerProjekte();
+    if (!Array.isArray(projects)) throw new Error('Ungültige Projektliste.');
+    projektList.value = projects.sort((a, b) => a.projektnummer.localeCompare(b.projektnummer, 'de', { numeric: true }));
+    selectedProjekte.value = selectedProjekte.value.filter(id => projects.some(p => p.id === id));
+    projectsReady.value = true;
+  } catch (error) {
+    formError.value = getErrorMessage(error, 'Projekte konnten nicht vom Server geladen werden.');
+  } finally { loadingProjects.value = false; }
+}
+
 async function openCreateNew() {
+  if (!props.serverAvailable || saving.value || loadingProjects.value) return;
   showDialog.value = true;
-  await refreshProjektList({ errorFeedback: true });
+  await loadProjects();
 }
 
 const addBauwerk = async () => {
-  if(!bauwerkBezeichnung.value){
-    feedbackStore.addFeedback({
-      message: "Bauwerk konnte nicht gespeichert werden, da kein Name angegeben wurde",
-      type: FeedbackType.ERROR,
-      action: "Speichern"
-    });
+  if (saving.value || loadingProjects.value || !projectsReady.value || !props.serverAvailable) return;
+  const name = bauwerkBezeichnung.value.trim();
+  formError.value = '';
+  if (!name) {
+    formError.value = 'Bitte geben Sie einen Bauwerknamen ein.';
     return;
   }
-  if(bauwerke.find(bauwerk => bauwerk.bezeichnung === bauwerkBezeichnung.value)){
-    feedbackStore.addFeedback({
-      message: "Bauwerk existiert bereits",
-      type: FeedbackType.ERROR,
-      action: "Speichern"
-    });
-    return;
-  }
-  
-  let isSuccess;
-  let errorMessage = '';
+  saving.value = true;
   try {
-    const bauwerkData = { bezeichnung: bauwerkBezeichnung.value, projekt: selectedProjekte.value } as IBauwerk;
-    await apiConnector.postResource(BAUWERKE_ENDPOINT, bauwerkData);
-    await setBauwerkList();
-    isSuccess = true;
-  } catch (error) {
-    isSuccess = false;
-    errorMessage = getErrorMessage(error, '');
-  } finally {
-    feedbackStore.addFeedback({
-      message: isSuccess 
-        ? `Bauwerk „${bauwerkBezeichnung.value}“`
-        : `Bauwerk „${bauwerkBezeichnung.value}“ konnte nicht gespeichert werden ${errorMessage}`.trim(),
-      type: isSuccess ? FeedbackType.SUCCESS : FeedbackType.ERROR,
-      action: "Speichern"
-    });
-
+    // Django validates uniqueness against ALL server records, not only local copies.
+    const result = await createBauwerkOnline(
+      { bezeichnung: name, projekt: [...selectedProjekte.value] }, projektList.value,
+    );
+    if (result.localWarning) feedbackStore.addWarning(result.localWarning, 'Speichern');
+    else feedbackStore.addSuccess(`Bauwerk „${result.record.bezeichnung}“ gespeichert.`, 'Speichern');
+    // A committed server save must never be retried because refreshing the UI failed.
+    saving.value = false;
     closeCreateNew();
-  }
+    try { await bauwerkStore.setBauwerkList(); }
+    catch (error) { feedbackStore.addWarning('Auf dem Server gespeichert. Die Bauwerksliste konnte nicht aktualisiert werden.', 'Speichern'); }
+    emit('created');
+  } catch (error) {
+    // Keep the dialog and all inputs for correction/retry after a rejected POST.
+    formError.value = getErrorMessage(error, 'Bauwerk konnte nicht gespeichert werden.');
+  } finally { saving.value = false; }
 };
 
 function closeCreateNew() {
+  if (saving.value) return;
   showDialog.value = false;
-  bauwerkBezeichnung.value = "";
+  bauwerkBezeichnung.value = '';
   selectedProjekte.value = [];
+  projektList.value = [];
+  projectsReady.value = false;
+  formError.value = '';
 }
 
 function simplifyString(characters: string) {
@@ -161,7 +189,7 @@ function searchSimilar(bezeichnung: string): IBauwerk[] {
 
   const userInputParts = new Set(splitAtSpaces(simplifyString(bezeichnung)));
 
-  const matchingBauwerke = bauwerke.filter(bauwerk => {
+  const matchingBauwerke = bauwerkStore.bauwerke.filter(bauwerk => {
     const simplified = simplifyString(bauwerk.bezeichnung);
     const existingBauwerkParts = splitAtSpaces(simplified);
     return existingBauwerkParts.some(part => part && userInputParts.has(part));

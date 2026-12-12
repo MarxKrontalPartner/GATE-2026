@@ -81,4 +81,14 @@ describe('Dashboard Django connectivity', () => {
     await updateCheck;
     expect(dashboard.checking).toBe(false);
   });
+  it('can reach local Django without Wi-Fi and distinguishes auth rejection', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(null, {status: 200})).mockResolvedValueOnce(new Response(null, {status: 401})));
+    const dashboard = useDashboardStore();
+    await dashboard.checkServerAvailability();
+    expect(dashboard.serverState).toBe('available');
+    await dashboard.checkServerAvailability();
+    expect(dashboard.serverState).toBe('unauthorized');
+  });
+
 });

@@ -156,6 +156,7 @@ export function installAuthFetch(onLoggedOut: () => void) {
     if (response.status !== 401 || input instanceof Request) return response;
 
     const fresh = await refreshAccess();
+    if (init?.signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
     if (fresh) return plainFetch(input, withToken(input, init, fresh));
     if (!isLoggedIn()) onLoggedOut();
     return response;

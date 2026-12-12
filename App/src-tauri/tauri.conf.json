@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "MKP Diagnostik · Offline",
+        "title": "MKP Diagnostik",
         "width": 1120,
         "height": 760
       }

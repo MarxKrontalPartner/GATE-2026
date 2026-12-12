@@ -117,23 +117,50 @@ pub async fn snapshot(db: &DatabaseConnection) -> Result<DashboardSnapshot, Stri
     // conflicts from the last sync.
     let mut offline_changed: HashSet<i64> = HashSet::new();
     let mut sync_conflicts: HashSet<i64> = HashSet::new();
-    for table in crate::services::domain_service::SYNCED_TABLES {
+    let local_tables = crate::services::domain_service::SYNCED_TABLES.iter().copied()
+        .chain([crate::services::domain_service::STELLE_TABLE, crate::services::domain_service::BOHRKERN_TABLE, crate::services::domain_service::PROBE_TABLE, crate::services::domain_service::MEDIA_TABLE]);
+    for table in local_tables {
         let mut changed: HashSet<String> = changes::Entity::find()
-            .filter(changes::Column::TableName.eq(*table))
+            .filter(changes::Column::TableName.eq(table))
             .all(db).await.map_err(|e| e.to_string())?
             .into_iter().map(|row| row.row_pk).collect();
         changed.extend(record_state::Entity::find()
-            .filter(record_state::Column::EntityTable.eq(*table))
+            .filter(record_state::Column::EntityTable.eq(table))
             .filter(record_state::Column::SyncStatus.eq("new"))
             .all(db).await.map_err(|e| e.to_string())?
             .into_iter().map(|row| row.local_pk));
         let conflicting: HashSet<String> = conflicts::Entity::find()
-            .filter(conflicts::Column::EntityTable.eq(*table))
+            .filter(conflicts::Column::EntityTable.eq(table))
             .filter(conflicts::Column::Status.eq("unresolved"))
             .all(db).await.map_err(|e| e.to_string())?
             .into_iter().map(|row| row.local_pk).collect();
         if changed.is_empty() && conflicting.is_empty() { continue; }
-        for (id, bauwerk_id) in record_bauwerke(db, table).await? {
+        let owners = if table == crate::services::domain_service::STELLE_TABLE {
+            crate::entities::bauwerksdiagnostik_untersuchungsstelle::Entity::find()
+                .all(db).await.map_err(|e| e.to_string())?.into_iter()
+                .map(|row| (row.id, row.bauwerk_id)).collect::<Vec<_>>()
+        } else if table == crate::services::domain_service::BOHRKERN_TABLE {
+            use crate::entities::{bauwerksdiagnostik_kernbohrung as drilling, bauwerksdiagnostik_probe as probe};
+            let mut pairs: Vec<(i64, i64)> = drilling::Entity::find().all(db).await.map_err(|e| e.to_string())?
+                .into_iter().filter_map(|row| row.bohrkern_id.zip(row.bauwerk_id)).collect();
+            pairs.extend(probe::Entity::find().all(db).await.map_err(|e| e.to_string())?
+                .into_iter().filter_map(|row| row.bohrkern_id.zip(row.bauwerk_id_id)));
+            pairs
+        } else if table == crate::services::domain_service::PROBE_TABLE {
+            use crate::entities::{bauwerksdiagnostik_probe as probe, bauwerksdiagnostik_chloridanalyse as chloride,
+                bauwerksdiagnostik_druckfestigkeitspruefung as pressure};
+            let mut pairs: Vec<(i64, i64)> = probe::Entity::find().all(db).await.map_err(|e| e.to_string())?
+                .into_iter().filter_map(|row| row.bauwerk_id_id.map(|building| (row.id, building))).collect();
+            pairs.extend(chloride::Entity::find().all(db).await.map_err(|e| e.to_string())?
+                .into_iter().filter_map(|row| row.probe_id.zip(row.bauwerk_id)));
+            pairs.extend(pressure::Entity::find().all(db).await.map_err(|e| e.to_string())?
+                .into_iter().filter_map(|row| row.probe_id.zip(row.bauwerk_id)));
+            pairs
+        } else if table == crate::services::domain_service::MEDIA_TABLE {
+            crate::entities::bauwerksdiagnostik_media::Entity::find().all(db).await.map_err(|e| e.to_string())?
+                .into_iter().filter_map(|row| row.bauwerk_id.map(|building| (row.id, building))).collect()
+        } else { record_bauwerke(db, table).await? };
+        for (id, bauwerk_id) in owners {
             let pk = id.to_string();
             if changed.contains(&pk) { offline_changed.insert(bauwerk_id); }
             if conflicting.contains(&pk) { sync_conflicts.insert(bauwerk_id); }
@@ -419,6 +446,61 @@ mod tests {
                     "conflicts": [{"field": "bemerkung", "server_value": "vom Server"}]}]}), &sent)
                 .await.unwrap();
             assert_eq!(snapshot(&db).await.unwrap().bauwerke[0].sync_status, "conflict");
+        });
+    }
+
+    #[test]
+    fn offline_stelle_saving_keeps_parent_identity_and_dashboard_pending() {
+        tauri::async_runtime::block_on(async {
+            use crate::{repositories::domain_repository as domain, services::domain_service};
+            use crate::entities::{client_sync_outbox as outbox, client_record_state as state};
+            let pool = SqlitePoolOptions::new().max_connections(1)
+                .connect_with(SqliteConnectOptions::new().in_memory(true).foreign_keys(true))
+                .await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+            let project_spec = domain_service::resource("Projekt").unwrap();
+            let building_spec = domain_service::resource("Bauwerk").unwrap();
+            let point = domain_service::resource("Untersuchungsstelle").unwrap();
+            let method = domain_service::resource("Kernbohrung").unwrap();
+            let project = domain::create(&db, project_spec, json!({
+                "name":"Testprojekt","projektnummer":"T-1","bezeichnung":"Test"
+            })).await.unwrap();
+            let building = domain::create(&db, building_spec, json!({
+                "bezeichnung":"Demo", "projekt":[project["id"]]
+            })).await.unwrap();
+            let b = building["id"].as_i64().unwrap();
+            let p = project["id"].as_i64().unwrap();
+            assert_eq!(record_baselines(&db, vec![building]).await.unwrap(), 1);
+            let server = json!({"id":42,"name":"Serverpunkt","bemerkung":"", "bauwerk":b,"projekt":p,"media":[]});
+            domain::mirror_diagnostic_save(&db, point, vec![server.clone()], true).await.unwrap();
+            assert_eq!(snapshot(&db).await.unwrap().bauwerke[0].sync_status, "synced");
+            domain::update(&db, point, 42, json!({"bemerkung":"offline bearbeitet"})).await.unwrap();
+            assert_eq!(snapshot(&db).await.unwrap().bauwerke[0].sync_status, "unsynced");
+            let mirrored = domain::mirror(&db, point, vec![server], false).await.unwrap();
+            assert_eq!(mirrored.written, 0);
+            assert_eq!(domain::get(&db, point, 42).await.unwrap()["bemerkung"], "offline bearbeitet");
+            let payload = domain_service::prepare_for_save(&db, point,
+                json!({"name":"Lokaler Punkt","bemerkung":"", "bauwerk":b,"projekt":p}), true).await.unwrap();
+            let created = domain::create(&db, point, payload).await.unwrap();
+            let local_id = created["id"].as_i64().unwrap();
+            assert!(local_id < 0);
+            assert_eq!(state::Entity::find_by_id((point.table.to_string(), local_id.to_string()))
+                .one(&db).await.unwrap().unwrap().sync_status, "new");
+            assert_eq!(outbox::Entity::find().filter(outbox::Column::EntityTable.eq(point.table))
+                .all(&db).await.unwrap().len(), 1);
+            domain::update(&db, point, local_id, json!({"name":"Neuer Name"})).await.unwrap();
+            assert_eq!(domain::get(&db, point, local_id).await.unwrap()["name"], "Neuer Name");
+            let payload = domain_service::prepare_for_save(&db, method, json!({
+                "bauwerk":b, "projekt":p, "untersuchungsstelle":local_id,
+                "datum":"2026-12-07","bemerkung":"Messung","kuehlung":"","verschlussmaterial":""
+            }), true).await.unwrap();
+            let child = domain::create(&db, method, payload).await.unwrap();
+            assert!(child["id"].as_i64().unwrap() < 0);
+            assert_eq!(child["untersuchungsstelle"], json!(local_id));
+            assert_eq!(snapshot(&db).await.unwrap().bauwerke[0].sync_status, "unsynced");
+            // Transport endpoints and dependency remapping belong to the separate sync task.
+            assert!(domain_service::sync_spec(point.table).is_none());
         });
     }
 }

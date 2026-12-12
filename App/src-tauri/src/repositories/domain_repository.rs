@@ -67,6 +67,16 @@ fn default_value(col: &ColumnInfo) -> Option<Value> {
     else { Some(Value::String(String::new())) }
 }
 
+// Empty Django FileFields are serialized as null. Only explicitly blankable
+// text fields on Media/DocumentMedia may be converted to an empty string.
+fn normalize_media_blank(table: &str, column: &str, value: Value) -> Value {
+    if value.is_null() && (matches!((table, column),
+        ("bauwerksdiagnostik_documentmedia", "preview" | "preview_image" | "file_format") |
+        ("bauwerksdiagnostik_media", "beschreibung" | "hochgeladen_von"))) {
+        Value::String(String::new())
+    } else { value }
+}
+
 fn normalize(value: Value, col: &ColumnInfo) -> Result<Value, String> {
     if json_field(&col.name) { return Ok(value); }
     let t = col.sql_type.to_uppercase();
@@ -108,7 +118,7 @@ where E: EntityTrait, C: ConnectionTrait {
         let supplied = api_to_column_value(payload, db_name).cloned()
             .or_else(|| if creating && !importing { default_value(info) } else { None });
         if let Some(v) = supplied {
-            out.insert(col.json_key().to_owned(), normalize(v, info)?);
+            out.insert(col.json_key().to_owned(), normalize(normalize_media_blank(table, db_name, v), info)?);
         }
     }
     Ok(Value::Object(out))
@@ -162,6 +172,17 @@ where E: EntityTrait, E::Model: Serialize, C: ConnectionTrait {
     record.as_ref().map(entity_json::<E>).transpose()
 }
 
+// SeaORM 2.0.4's generated-ID retrieval can panic on a negative SQLite
+// last_insert_rowid. We already own these primary keys, so only check the
+// affected row count. The caller reads the saved record by its signed ID.
+async fn insert_known_id<E, C>(conn: &C, active: E::ActiveModel) -> Result<(), String>
+where E: EntityTrait, C: ConnectionTrait {
+    let affected = E::insert(active).exec_without_returning(conn)
+        .await.map_err(|e| e.to_string())?;
+    if affected != 1 { return Err(format!("Expected one inserted row, got {affected}")); }
+    Ok(())
+}
+
 async fn write_row<E, C>(conn: &C, spec: DomainResource, payload: &Value,
     update_id: Option<i64>, importing: bool) -> Result<i64, String>
 where E: EntityTrait, C: ConnectionTrait,
@@ -181,7 +202,7 @@ where E: EntityTrait, C: ConnectionTrait,
         let mut merged = entity_json::<E>(&existing)?.as_object().cloned().unwrap_or_default();
         for (key, value) in map { merged.insert(key.clone(), value.clone()); }
         let fields = active_input::<E, C>(conn, spec.table, &merged, false, false).await?;
-        let mut active = E::ActiveModel::from_json(fields).map_err(|e| e.to_string())?;
+        let mut active = E::ActiveModel::from_json(fields).map_err(|e| format!("{} metadata: {e}", spec.table))?;
         active.try_set(id_col, id.into()).map_err(|e| e.to_string())?;
         active.update(conn).await.map_err(|e| e.to_string())?;
         Ok(id)
@@ -196,7 +217,11 @@ where E: EntityTrait, C: ConnectionTrait,
             }
         }
         let fields = active_input::<E, C>(conn, spec.table, map, true, importing).await?;
-        let active = E::ActiveModel::from_json(fields).map_err(|e| e.to_string())?;
+        let active = E::ActiveModel::from_json(fields).map_err(|e| format!("{} metadata: {e}", spec.table))?;
+        if let Some(id) = explicit_id.filter(|id| *id < 0) {
+            insert_known_id::<E, C>(conn, active).await?;
+            return Ok(id);
+        }
         let saved = active.insert(conn).await.map_err(|e| e.to_string())?;
         let id = entity_json::<E>(&saved)?["id"].as_i64().ok_or("Saved record lacks id")?;
         Ok(id)
@@ -308,7 +333,8 @@ async fn attach_links<C: ConnectionTrait>(conn: &C, spec: DomainResource, row: &
     -> Result<(), String> {
     let Some(id) = row.get("id").and_then(Value::as_i64) else { return Ok(()); };
     for rel in spec.relations {
-        let ids = with_join!(rel.table, link_ids, conn, rel, id)?;
+        let mut ids = with_join!(rel.table, link_ids, conn, rel, id)?;
+        ids.sort_by_key(|v| v.as_i64());
         row.as_object_mut().ok_or("Row must be object")?
             .insert(rel.property.into(), Value::Array(ids));
     }
@@ -377,11 +403,16 @@ where E: EntityTrait, C: ConnectionTrait,
                 }
             }
         }
-        E::ActiveModel::from_json(Value::Object(data)).map_err(|e| e.to_string())?
-            .insert(conn).await.map_err(|e| e.to_string())?;
+        let active = E::ActiveModel::from_json(Value::Object(data))
+            .map_err(|e| format!("{table} metadata: {e}"))?;
+        if id < 0 {
+            insert_known_id::<E, C>(conn, active).await?;
+        } else {
+            active.insert(conn).await.map_err(|e| e.to_string())?;
+        }
     } else if data.len() > 1 {
-        let mut active = E::ActiveModel::from_json(Value::Object(data))
-            .map_err(|e| e.to_string())?;
+        let active = E::ActiveModel::from_json(Value::Object(data))
+            .map_err(|e| format!("{table} metadata: {e}"))?;
         active.update(conn).await.map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -449,13 +480,42 @@ pub async fn get(db: &DatabaseConnection, spec: DomainResource, id: i64)
 pub async fn create(db: &DatabaseConnection, spec: DomainResource, payload: Value)
     -> Result<Value, String> {
     let txn = db.begin().await.map_err(|e| e.to_string())?;
+    if matches!(spec.table, crate::services::domain_service::STELLE_TABLE |
+        crate::services::domain_service::BOHRKERN_TABLE | crate::services::domain_service::PROBE_TABLE | crate::services::domain_service::MEDIA_TABLE) {
+        // Insert with a negative ID directly; never assign a server-looking positive ID.
+        macro_rules! insert_temporary {
+            ($entity:ident) => {{
+                use entities::$entity as entity;
+                let lowest = entity::Entity::find().order_by_asc(entity::Column::Id)
+                    .one(&txn).await.map_err(|e| e.to_string())?.map(|row| row.id).unwrap_or(0);
+                let id = lowest.min(0).checked_sub(1).ok_or("Keine temporäre ID verfügbar")?;
+                let obj = payload.as_object().ok_or("Expected object")?;
+                let fields = active_input::<entity::Entity, _>(&txn, spec.table, obj, true, false).await?;
+                let mut active = entity::ActiveModel::from_json(fields).map_err(|e| e.to_string())?;
+                active.id = sea_orm::Set(id);
+                insert_known_id::<entity::Entity, _>(&txn, active).await?;
+                if spec.table == crate::services::domain_service::MEDIA_TABLE { media_child_save(&txn, id, &payload).await?; }
+                set_links(&txn, spec, id, obj, true).await?;
+                crate::repositories::sync_repository::record_create(&txn, spec.table, id).await?;
+                id
+            }};
+        }
+        let id = match spec.table {
+            crate::services::domain_service::STELLE_TABLE => insert_temporary!(bauwerksdiagnostik_untersuchungsstelle),
+            crate::services::domain_service::BOHRKERN_TABLE => insert_temporary!(bauwerksdiagnostik_bohrkern),
+            crate::services::domain_service::PROBE_TABLE => insert_temporary!(bauwerksdiagnostik_probe),
+            _ => insert_temporary!(bauwerksdiagnostik_media),
+        };
+        txn.commit().await.map_err(|e| e.to_string())?;
+        return get(db, spec, id).await;
+    }
     let mut id = with_domain!(spec.table, write_row, &txn, spec, &payload, None, false)?;
     if spec.table == "bauwerksdiagnostik_media" { media_child_save(&txn, id, &payload).await?; }
     set_links(&txn, spec, id, payload.as_object().ok_or("Expected object")?, true).await?;
     // Synced tables are only created locally when offline: the record gets a
     // temporary negative id (the server assigns the real one), the status "new"
     // and a "create" row in client_sync_outbox.
-    if crate::services::domain_service::sync_spec(spec.table).is_some() {
+    if crate::services::domain_service::local_change_fields(spec.table).is_some() {
         let temp = next_temp_id(&txn, spec.table).await?;
         remap_id(&txn, spec, id, temp).await?;
         crate::repositories::sync_repository::record_create(&txn, spec.table, temp).await?;
@@ -463,6 +523,60 @@ pub async fn create(db: &DatabaseConnection, spec: DomainResource, payload: Valu
     }
     txn.commit().await.map_err(|e| e.to_string())?;
     get(db, spec, id).await
+}
+
+/// Saves a local attachment, subtype, parent relationship and pending state together.
+/// The file service writes the bytes first and removes them if this transaction fails.
+pub async fn create_investigation_attachment(db: &DatabaseConnection, mut payload: Value,
+    field: &str) -> Result<Value, String> {
+    use crate::{services::domain_service as domain, repositories::sync_repository as sync};
+    use entities::bauwerksdiagnostik_media as media;
+    let model = payload.get("model_name").and_then(Value::as_str).unwrap_or("").to_lowercase();
+    let kind = payload.get("media_type").and_then(Value::as_str).unwrap_or("");
+    if !matches!((model.as_str(), field, kind),
+        ("kernbohrung", "bilder", "image") | ("chloridanalyse", "bilder", "image") |
+        ("chloridanalyse", "pruefberichte", "document")) {
+        return Err("Unsupported investigation attachment".into());
+    }
+    let parent_id = payload.get("model_pk").and_then(Value::as_i64).filter(|id| *id != 0)
+        .ok_or("Missing investigation ID")?;
+    let spec = domain::resource(&model)?;
+    eprintln!("[GATE media] local transaction: begin");
+    let txn = db.begin().await.map_err(|e| e.to_string())?;
+    let mut before = with_domain!(spec.table, find_one, &txn, parent_id)?
+        .ok_or("Untersuchung nicht lokal verfügbar")?;
+    if sync::keep_local_reason(&txn, spec.table, parent_id).await? == Some("conflict") {
+        return Err("Bitte zuerst den Konflikt der Untersuchung lösen".into());
+    }
+    attach_links(&txn, spec, &mut before).await?;
+    let building = before.get("bauwerk").and_then(Value::as_i64).filter(|id| *id > 0)
+        .ok_or("Untersuchung hat kein Bauwerk")?;
+    let data = payload.as_object_mut().ok_or("Expected media object")?;
+    data.insert("bauwerk".into(), Value::from(building));
+    data.insert("model_name".into(), Value::String(model));
+    let lowest = media::Entity::find().order_by_asc(media::Column::Id).one(&txn)
+        .await.map_err(|e| e.to_string())?.map(|row| row.id).unwrap_or(0);
+    let id = lowest.min(0).checked_sub(1).ok_or("Keine temporäre Media-ID verfügbar")?;
+    let fields = active_input::<media::Entity, _>(&txn, domain::MEDIA_TABLE, data, true, false).await?;
+    let mut active = media::ActiveModel::from_json(fields).map_err(|e| format!("Media metadata: {e}"))?;
+    active.id = sea_orm::Set(id);
+    insert_known_id::<media::Entity, _>(&txn, active).await?;
+    eprintln!("[GATE media] local transaction: media inserted, saving subtype");
+    media_child_save(&txn, id, &payload).await.map_err(|e| format!("Media subtype: {e}"))?;
+    let rel = spec.relations.iter().find(|r| r.property == field).ok_or("Missing relation")?;
+    with_join!(rel.table, write_links, &txn, rel, parent_id, &[Value::from(id)], false)?;
+    eprintln!("[GATE media] local transaction: linked, recording pending changes");
+    sync::record_create(&txn, domain::MEDIA_TABLE, id).await?;
+    let mut after = before.clone();
+    attach_links(&txn, spec, &mut after).await?;
+    sync::record_update(&txn, spec.table, parent_id, domain::local_change_fields(spec.table)
+        .ok_or("Missing local tracking fields")?, &before, &after).await?;
+    // Read the result before committing, so a failed read cannot leave a committed row without bytes.
+    let mut saved = find_one::<media::Entity, _>(&txn, id).await?.ok_or("Media not found")?;
+    media_child_load(&txn, id, &mut saved).await?;
+    eprintln!("[GATE media] local transaction: commit");
+    txn.commit().await.map_err(|e| e.to_string())?;
+    Ok(saved)
 }
 
 /// Next temporary id for a record created offline: -1, -2, … (never used by the server).
@@ -503,20 +617,22 @@ pub(crate) async fn remap_id<C: ConnectionTrait>(conn: &C, spec: DomainResource,
 pub async fn update(db: &DatabaseConnection, spec: DomainResource, id: i64, payload: Value)
     -> Result<Value, String> {
     let txn = db.begin().await.map_err(|e| e.to_string())?;
-    let sync = crate::services::domain_service::sync_spec(spec.table);
-    let before = match sync {
+    let sync = crate::services::domain_service::local_change_fields(spec.table);
+    let mut before = match sync {
         Some(_) => with_domain!(spec.table, find_one, &txn, id)?,
         None => None,
     };
+    if let Some(row) = before.as_mut() { attach_links(&txn, spec, row).await?; }
     with_domain!(spec.table, write_row, &txn, spec, &payload, Some(id), false)?;
     if spec.table == "bauwerksdiagnostik_media" { media_child_save(&txn, id, &payload).await?; }
     set_links(&txn, spec, id, payload.as_object().ok_or("Expected object")?, true).await?;
     // Record the changed sync fields in the outbox, in the same transaction.
     if let (Some(sync), Some(before)) = (sync, before) {
-        let after = with_domain!(spec.table, find_one, &txn, id)?
+        let mut after = with_domain!(spec.table, find_one, &txn, id)?
             .ok_or_else(|| format!("Record {id} not found"))?;
+        attach_links(&txn, spec, &mut after).await?;
         crate::repositories::sync_repository::record_update(
-            &txn, spec.table, id, sync.fields, &before, &after).await?;
+            &txn, spec.table, id, sync, &before, &after).await?;
     }
     txn.commit().await.map_err(|e| e.to_string())?;
     get(db, spec, id).await
@@ -560,13 +676,30 @@ pub async fn mirror(db: &DatabaseConnection, spec: DomainResource, records: Vec<
     online_save: bool) -> Result<MirrorResult, String> {
     use crate::repositories::sync_repository;
     let mut result = MirrorResult::default();
-    // Media rows need their file contents; they are not mirrored here.
-    if spec.table == "bauwerksdiagnostik_media" { return Ok(result); }
-    let synced = crate::services::domain_service::sync_spec(spec.table).is_some();
+    // Media metadata updates must preserve the separately cached file.
+    if spec.table == "bauwerksdiagnostik_media" {
+        // Metadata-only server response: never replace the cached file path or clear offline edits.
+        for record in records {
+            let id = record.get("id").and_then(Value::as_i64).ok_or("Missing media ID")?;
+            let txn = db.begin().await.map_err(|e| e.to_string())?;
+            if let Some(reason) = sync_repository::keep_local_reason(&txn, spec.table, id).await? {
+                result.skipped.push(serde_json::json!({"id":id,"reason":reason}));
+                continue;
+            }
+            let mut metadata = record.as_object().ok_or("Expected media object")?.clone();
+            metadata.remove("datei");
+            apply_server_row(&txn, spec, id, &Value::Object(metadata.clone())).await?;
+            media_child_save(&txn, id, &Value::Object(metadata)).await?;
+            txn.commit().await.map_err(|e| e.to_string())?;
+            result.written += 1;
+        }
+        return Ok(result);
+    }
+    let synced = crate::services::domain_service::local_change_fields(spec.table).is_some();
     for record in &records {
         let id = record.get("id").and_then(Value::as_i64).ok_or("Mirror requires an id")?;
         let txn = db.begin().await.map_err(|e| e.to_string())?;
-        if synced && !online_save {
+        if synced && (!online_save || spec.table == crate::services::domain_service::STELLE_TABLE) {
             if let Some(reason) = sync_repository::keep_local_reason(&txn, spec.table, id).await? {
                 txn.rollback().await.map_err(|e| e.to_string())?;
                 result.skipped.push(serde_json::json!({ "id": id, "reason": reason }));
@@ -600,6 +733,189 @@ pub async fn mirror(db: &DatabaseConnection, spec: DomainResource, records: Vec<
         }
     }
     Ok(result)
+}
+
+/// Strict server-first mirror for a diagnostic save. The record, links and
+/// sync metadata are one transaction. Unlike downloads, partial link copies
+/// are failures; a server-assigned create ID may never replace a local row.
+pub async fn mirror_diagnostic_save(db: &DatabaseConnection, spec: DomainResource,
+    records: Vec<Value>, creating: bool) -> Result<MirrorResult, String> {
+    mirror_diagnostic_save_recovering(db, spec, records, creating, None).await
+}
+
+/// Only child/reference rows can be reconciled on an occupied create ID. A
+/// different row is never replaced if it has relationships or pending state.
+fn recoverable_child(table: &str) -> bool {
+    matches!(table, "bauwerksdiagnostik_bohrkern" | "bauwerksdiagnostik_probe" | "bauwerksdiagnostik_material")
+}
+fn same_child_snapshot(local: &Value, server: &Value) -> bool {
+    let (Some(a), Some(b)) = (local.as_object(), server.as_object()) else { return false; };
+    a.iter().all(|(key, value)| {
+        let Some(other) = b.get(key) else { return false; };
+        match (value.as_array(), other.as_array()) {
+            (Some(x), Some(y)) => {
+                let mut x = x.clone(); let mut y = y.clone();
+                x.sort_by_key(|v| v.as_i64()); y.sort_by_key(|v| v.as_i64()); x == y
+            }
+            _ if value.is_number() && other.is_number() => value.as_f64() == other.as_f64(),
+            _ => value == other,
+        }
+    })
+}
+async fn archive_unreferenced_collision<C: ConnectionTrait>(conn: &C, spec: DomainResource,
+    id: i64, old: &Value, directory: &std::path::Path) -> Result<(), String> {
+    use crate::entities::{client_record_state as state, client_sync_outbox as outbox,
+        client_sync_tombstones as tombstone, client_sync_conflicts as conflicts};
+    let key = (spec.table.to_string(), id.to_string());
+    let record_state = state::Entity::find_by_id(key.clone()).one(conn).await.map_err(|e| e.to_string())?;
+    if record_state.as_ref().is_some_and(|s| s.sync_status != "synced" || s.deleted_at.is_some() || s.server_pk.as_ref().is_some_and(|pk| pk != &id.to_string())) ||
+        tombstone::Entity::find_by_id(key).one(conn).await.map_err(|e| e.to_string())?.is_some() ||
+        outbox::Entity::find().filter(outbox::Column::EntityTable.eq(spec.table))
+            .filter(outbox::Column::LocalPk.eq(id.to_string())).one(conn).await.map_err(|e| e.to_string())?.is_some() ||
+        conflicts::Entity::find().filter(conflicts::Column::EntityTable.eq(spec.table))
+            .filter(conflicts::Column::LocalPk.eq(id.to_string())).one(conn).await.map_err(|e| e.to_string())?.is_some() {
+        return Err("Lokale ID bereits belegt: Synchronisationsdaten müssen geprüft werden.".into());
+    }
+    // A locally removed link can still exist in a pending base value. Protect
+    // it too; changing the identity would invalidate the future sync patch.
+    let fields: &[(&str, &str)] = match spec.table {
+        "bauwerksdiagnostik_material" => &[("bauwerksdiagnostik_bohrkern", "material"), ("bauwerksdiagnostik_probe", "material")],
+        "bauwerksdiagnostik_bohrkern" => &[("bauwerksdiagnostik_kernbohrung", "bohrkern"), ("bauwerksdiagnostik_probe", "bohrkern")],
+        "bauwerksdiagnostik_probe" => &[("bauwerksdiagnostik_chloridanalyse", "probe"), ("bauwerksdiagnostik_druckfestigkeitspruefung", "probe")],
+        _ => return Err("Nicht unterstützte ID-Reparatur".into()),
+    };
+    fn contains_id(value: &Value, id: i64) -> bool {
+        value.as_i64() == Some(id) || value.as_str().and_then(|s| s.parse::<i64>().ok()) == Some(id) ||
+            value.as_array().is_some_and(|a| a.iter().any(|v| contains_id(v, id)))
+    }
+    use crate::entities::client_sync_changes as changes;
+    for (table, field) in fields {
+        let pending = changes::Entity::find().filter(changes::Column::TableName.eq(*table))
+            .filter(changes::Column::ColumnName.eq(*field)).all(conn).await.map_err(|e| e.to_string())?;
+        if pending.iter().any(|c| contains_id(&c.server_value, id) || contains_id(&c.new_value, id)) {
+            return Err("Lokale ID bereits belegt: ausstehende Verknüpfungsänderungen bleiben erhalten.".into());
+        }
+        let related_conflicts = conflicts::Entity::find().filter(conflicts::Column::EntityTable.eq(*table))
+            .filter(conflicts::Column::ColumnName.eq(*field)).all(conn).await.map_err(|e| e.to_string())?;
+        if related_conflicts.iter().any(|c| contains_id(&c.server_value, id) || contains_id(&c.new_value, id)) {
+            return Err(format!("Lokale ID bereits belegt: Konflikt in {table}.{field} verweist auf ID {id}."));
+        }
+        // Queued creates with no stored payload are built from the current
+        // local row by sync_repository::take_creates. An unrelated, never-sent
+        // create is not evidence of a reference to this particular child.
+        // Actual current references are checked below in the same transaction.
+        // Keep unknown payloads and in-flight/previously attempted operations
+        // protected: their historical references may not be in the live row.
+        let operations = outbox::Entity::find()
+            .filter(outbox::Column::EntityTable.eq(*table))
+            .all(conn).await.map_err(|e| e.to_string())?;
+        for op in operations {
+            if op.status == "acknowledged" { continue; }
+            if op.operation == "create" && op.status == "pending" && op.attempt_count == 0
+                && op.payload_json.is_none() && op.last_attempt_at.is_none() {
+                if let Ok(pk) = op.local_pk.parse::<i64>() {
+                    if pk < 0 && with_domain!(*table, find_one, conn, pk)?.is_some() {
+                        continue;
+                    }
+                }
+            }
+            return Err(format!("Lokale ID bereits belegt: offene Synchronisationsoperation {table} ID {} ({}, {}). Bitte prüfen.", op.local_pk, op.operation, op.status));
+        }
+    }
+    // All incoming physical relations in migration 0001 plus polymorphic media.
+    let refs: &[(&str, &str, bool)] = match spec.table {
+        "bauwerksdiagnostik_material" => &[("bauwerksdiagnostik_bohrkern_material", "material_id", true),
+            ("bauwerksdiagnostik_probe_material", "material_id", true)],
+        "bauwerksdiagnostik_bohrkern" => &[("bauwerksdiagnostik_kernbohrung", "bohrkern_id", false),
+            ("bauwerksdiagnostik_probe", "bohrkern_id", false)],
+        "bauwerksdiagnostik_probe" => &[("bauwerksdiagnostik_chloridanalyse", "probe_id", false),
+            ("bauwerksdiagnostik_druckfestigkeitspruefung", "probe_id", false)],
+        _ => return Err("Nicht unterstützte ID-Reparatur".into()),
+    };
+    // Use SeaORM entity finders, not handwritten SQL. Existing junction links
+    // and own photos/materials are also protected (no silent reassignments).
+    for (table, field, join) in refs {
+        let filters = vec![(field.to_string(), Value::from(id))];
+        let rows = if *join {
+            match *table {
+                "bauwerksdiagnostik_bohrkern_material" => find_rows::<entities::bauwerksdiagnostik_bohrkern_material::Entity, _>(conn, &filters).await?,
+                "bauwerksdiagnostik_probe_material" => find_rows::<entities::bauwerksdiagnostik_probe_material::Entity, _>(conn, &filters).await?,
+                _ => return Err("Unbekannte Verknüpfung".into()),
+            }
+        } else { with_domain!(*table, find_rows, conn, &filters)? };
+        if !rows.is_empty() { return Err(format!("Lokale ID bereits belegt: {table} verweist auf ID {id}. Keine Daten überschrieben.")); }
+    }
+    if spec.relations.iter().any(|rel| old.get(rel.property).and_then(Value::as_array).is_some_and(|a| !a.is_empty())) ||
+        (spec.table == "bauwerksdiagnostik_probe" && !old.get("bohrkern").unwrap_or(&Value::Null).is_null()) {
+        return Err("Lokale ID bereits belegt: lokale Verknüpfungen bleiben erhalten.".into());
+    }
+    let model = spec.table.strip_prefix("bauwerksdiagnostik_").unwrap_or(spec.table);
+    // model_name may use Django's class casing, so compare case-insensitively.
+    let media = entities::bauwerksdiagnostik_media::Entity::find()
+        .filter(entities::bauwerksdiagnostik_media::Column::ModelPk.eq(i32::try_from(id).map_err(|_| "Media-ID außerhalb des Bereichs")?))
+        .all(conn).await.map_err(|e| e.to_string())?;
+    if media.iter().any(|m| m.model_name.eq_ignore_ascii_case(model)) {
+        return Err("Lokale ID bereits belegt: lokale Dateien bleiben erhalten.".into());
+    }
+    // A replacement is recoverable: archive old data before modifying SQLite.
+    // If writing the archive fails, the transaction does not commit.
+    use std::io::Write;
+    std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let file = directory.join(format!("{}-{}-{}.json", spec.table, id, uuid::Uuid::new_v4()));
+    let payload = serde_json::json!({"table":spec.table,"record":old,"record_state":record_state});
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| e.to_string())?;
+    output.write_all(&serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    output.sync_all().map_err(|e| e.to_string())?;
+    // A replacement is a different identity. Keep its old state in the
+    // archive and let settle_after_server_write create a fresh state/UUID.
+    state::Entity::delete_by_id((spec.table.to_string(), id.to_string()))
+        .exec(conn).await.map_err(|e| e.to_string())?;
+    eprintln!("[GATE mirror] Unreferenced local collision archived: {}", file.display());
+    Ok(())
+}
+
+pub async fn mirror_diagnostic_save_recovering(db: &DatabaseConnection, spec: DomainResource,
+    records: Vec<Value>, creating: bool, archive_dir: Option<&std::path::Path>) -> Result<MirrorResult, String> {
+    use crate::{repositories::sync_repository, services::domain_service};
+    let synced = domain_service::local_change_fields(spec.table).is_some();
+    if !synced && !matches!(spec.table, "assetverwaltung_projekt" | "assetverwaltung_bauwerk" | "bauwerksdiagnostik_bohrkern" | "bauwerksdiagnostik_probe" | "bauwerksdiagnostik_material") {
+        return Err("Strict online mirror requires a supported resource".into());
+    }
+    let txn = db.begin().await.map_err(|e| e.to_string())?;
+    for record in &records {
+        let id = record.get("id").and_then(Value::as_i64).filter(|id| *id > 0)
+            .ok_or("Diagnostic mirror requires a positive server ID")?;
+        let existing = with_domain!(spec.table, find_one, &txn, id)?;
+        if let Some(reason) = sync_repository::keep_local_reason(&txn, spec.table, id).await? {
+            return Err(format!("Lokale Änderungen bleiben erhalten: {reason}"));
+        }
+        if creating {
+            if let Some(mut old) = existing.clone() {
+                if !recoverable_child(spec.table) { return Err("Lokale ID bereits belegt".into()); }
+                attach_links(&txn, spec, &mut old).await?;
+                if !same_child_snapshot(&old, record) {
+                    if !old.as_object().is_some_and(|row| row.keys().all(|key| record.get(key).is_some())) {
+                        return Err("Lokale ID bereits belegt: unvollständige Serverantwort".into());
+                    }
+                    let directory = archive_dir.ok_or("Lokale ID bereits belegt")?;
+                    archive_unreferenced_collision(&txn, spec, id, &old, directory).await?;
+                }
+            }
+        }
+        if existing.is_some() {
+            apply_server_row(&txn, spec, id, record).await?;
+        } else {
+            with_domain!(spec.table, write_row, &txn, spec, record, None, true)?;
+        }
+        // Missing FK targets or link failures roll back the entire local copy.
+        set_links(&txn, spec, id, record.as_object().ok_or("Expected object")?, true).await?;
+        if synced {
+            sync_repository::settle_after_server_write(&txn, spec.table, id,
+                record.get("version").and_then(Value::as_i64)).await?;
+        }
+    }
+    txn.commit().await.map_err(|e| e.to_string())?;
+    Ok(MirrorResult { written: records.len(), skipped: Vec::new() })
 }
 
 pub async fn delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
@@ -691,7 +1007,7 @@ pub async fn import(db: &DatabaseConnection, spec: DomainResource, records: Vec<
             media_child_save(&txn, id, record).await?;
         }
         // Remember the server version as the base for later sync patches.
-        if crate::services::domain_service::sync_spec(spec.table).is_some() {
+        if crate::services::domain_service::local_change_fields(spec.table).is_some() {
             crate::repositories::sync_repository::mark_synced(
                 &txn, spec.table, id, record.get("version").and_then(Value::as_i64)).await?;
         }
@@ -707,6 +1023,7 @@ pub async fn import_links(db: &DatabaseConnection, spec: DomainResource, records
         let obj = record.as_object().ok_or("Expected relation record")?;
         let id = obj.get("id").and_then(Value::as_i64)
             .ok_or("Relation import requires id")?;
+        if crate::repositories::sync_repository::keep_local_reason(&txn, spec.table, id).await?.is_some() { continue; }
         set_links(&txn, spec, id, obj, false).await?;
     }
     txn.commit().await.map_err(|e| e.to_string())
@@ -816,6 +1133,231 @@ mod tests {
             assert_eq!(filtered.len(), 1);
             delete(&db, bauwerk_spec, bauwerk_id).await.expect("ORM delete");
             assert!(get(&db, bauwerk_spec, bauwerk_id).await.is_err());
+        });
+    }
+
+    #[test]
+    fn material_links_are_tracked_and_preserved_on_download() {
+        tauri::async_runtime::block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+                .connect("sqlite::memory:").await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+            let material = crate::services::domain_service::resource("Material").unwrap();
+            let core = crate::services::domain_service::resource("Bohrkern").unwrap();
+            mirror_diagnostic_save(&db, material, vec![json!({"id": 1, "name": "Beton", "beschreibung": ""}),
+                json!({"id": 2, "name": "Stahl", "beschreibung": ""})], true).await.unwrap();
+            mirror_diagnostic_save(&db, core, vec![json!({"id": 10, "name": "BK", "anzahlProben": null, "material": [1]})], true).await.unwrap();
+            let saved = update(&db, core, 10, json!({"material": [2]})).await.unwrap();
+            assert_eq!(saved["material"], json!([2]));
+            assert_eq!(crate::repositories::sync_repository::keep_local_reason(&db, core.table, 10).await.unwrap(), Some("changes"));
+            let download = mirror(&db, core, vec![json!({"id": 10, "name": "BK", "material": [1]})], false).await.unwrap();
+            assert_eq!(download.written, 0);
+            assert_eq!(get(&db, core, 10).await.unwrap()["material"], json!([2]));
+            update(&db, core, 10, json!({"material": []})).await.unwrap();
+            assert_eq!(get(&db, core, 10).await.unwrap()["material"], json!([]));
+            assert!(get(&db, material, 1).await.is_ok());
+            assert!(get(&db, material, 2).await.is_ok());
+            let created = create(&db, core, json!({"name": "Offline BK", "material": [1, 2]})).await.unwrap();
+            assert!(created["id"].as_i64().unwrap() < 0);
+            assert_eq!(created["material"], json!([1, 2]));
+        });
+    }
+
+    #[test]
+    fn online_child_collision_recovery_keeps_references_and_archives_orphans() {
+        tauri::async_runtime::block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+                .connect("sqlite::memory:").await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+            let material = crate::services::domain_service::resource("Material").unwrap();
+            let core = crate::services::domain_service::resource("Bohrkern").unwrap();
+            let archive = std::env::temp_dir().join(format!("gate-collision-test-{}", uuid::Uuid::new_v4()));
+            let old = json!({"id":3,"name":"Legacy","beschreibung":"Old"});
+            let new = json!({"id":3,"name":"Server","beschreibung":"New"});
+            mirror_diagnostic_save(&db, material, vec![old.clone()], true).await.unwrap();
+            assert!(mirror_diagnostic_save(&db, material, vec![new.clone()], true).await.is_err());
+            mirror_diagnostic_save_recovering(&db, material, vec![new.clone()], true, Some(&archive)).await.unwrap();
+            assert_eq!(get(&db, material, 3).await.unwrap(), new);
+            let backup = std::fs::read_dir(&archive).unwrap().next().unwrap().unwrap().path();
+            let saved: Value = serde_json::from_slice(&std::fs::read(backup).unwrap()).unwrap();
+            assert_eq!(saved["record"], old);
+            mirror_diagnostic_save(&db, material, vec![new.clone()], true).await.unwrap();
+            assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 1);
+            let core_old = json!({"id":11,"name":"Legacy core","anzahlProben":null,"fotos":[],"material":[]});
+            let core_new = json!({"id":11,"name":"Server core","anzahlProben":null,"fotos":[],"material":[3]});
+            mirror_diagnostic_save(&db, core, vec![core_old], true).await.unwrap();
+            mirror_diagnostic_save_recovering(&db, core, vec![core_new], true, Some(&archive)).await.unwrap();
+            assert_eq!(get(&db, core, 11).await.unwrap()["material"], json!([3]));
+            assert!(mirror_diagnostic_save_recovering(&db, material, vec![json!({"id":3,"name":"Other","beschreibung":""})], true, Some(&archive)).await.is_err());
+            assert_eq!(get(&db, material, 3).await.unwrap(), new);
+            update(&db, core, 11, json!({"name":"Pending offline edit"})).await.unwrap();
+            assert!(mirror_diagnostic_save_recovering(&db, core, vec![json!({"id":11,"name":"Other","anzahlProben":null,"fotos":[],"material":[]})], true, Some(&archive)).await.is_err());
+            assert_eq!(get(&db, core, 11).await.unwrap()["name"], json!("Pending offline edit"));
+            std::fs::remove_dir_all(archive).unwrap();
+        });
+    }
+
+    #[test]
+    fn bohrkern_recovery_ignores_unrelated_queued_creates_but_protects_links() {
+        tauri::async_runtime::block_on(async {
+            use crate::{services::domain_service as domain, entities::client_sync_outbox as outbox};
+            let options = sqlx::sqlite::SqliteConnectOptions::new().in_memory(true).foreign_keys(true);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+                .connect_with(options).await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+            let core = domain::resource("Bohrkern").unwrap();
+            let drilling = domain::resource("Kernbohrung").unwrap();
+            let probe = domain::resource("Probe").unwrap();
+            let archive = std::env::temp_dir().join(format!("gate-core-recovery-{}", uuid::Uuid::new_v4()));
+            let old = json!({"id":14,"name":"Legacy core","anzahlProben":null,"fotos":[],"material":[]});
+            let new = json!({"id":14,"name":"Server core","anzahlProben":null,"fotos":[],"material":[]});
+            mirror_diagnostic_save(&db, core, vec![old.clone()], true).await.unwrap();
+            let unrelated = create(&db, drilling, json!({"datum":"2026-12-11","bemerkung":"Unrelated offline drilling"})).await.unwrap();
+            let unrelated_probe = create(&db, probe, json!({"probenbezeichnung":"Unrelated offline probe"})).await.unwrap();
+            let pending = outbox::Entity::find().all(&db).await.unwrap();
+            assert_eq!(pending.len(), 2);
+            assert!(pending.iter().all(|op| op.status == "pending" && op.attempt_count == 0 && op.payload_json.is_none()));
+            mirror_diagnostic_save_recovering(&db, core, vec![new.clone()], true, Some(&archive)).await.unwrap();
+            assert_eq!(get(&db, core, 14).await.unwrap()["name"], json!("Server core"));
+            assert_eq!(get(&db, drilling, unrelated["id"].as_i64().unwrap()).await.unwrap(), unrelated);
+            assert_eq!(get(&db, probe, unrelated_probe["id"].as_i64().unwrap()).await.unwrap(), unrelated_probe);
+            assert_eq!(outbox::Entity::find().all(&db).await.unwrap().len(), pending.len());
+            assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 1);
+            // A previously attempted create may contain a historical reference;
+            // do not infer safety from its current row.
+            let operation = pending.iter().find(|op| op.entity_table == drilling.table).unwrap().clone();
+            let mut active = operation.clone().into_active_model();
+            active.status = sea_orm::Set("sending".to_owned());
+            active.attempt_count = sea_orm::Set(1);
+            active.update(&db).await.unwrap();
+            let blocked = mirror_diagnostic_save_recovering(&db, core, vec![old.clone()], true, Some(&archive)).await.unwrap_err();
+            assert!(blocked.contains("offene Synchronisationsoperation"));
+            let mut active = operation.into_active_model();
+            active.status = sea_orm::Set("pending".to_owned());
+            active.attempt_count = sea_orm::Set(0);
+            active.update(&db).await.unwrap();
+            // A removed online link still has its original ID in the pending field patch.
+            let mut positive = unrelated.clone();
+            positive["id"] = json!(90);
+            positive["bohrkern"] = json!(14);
+            mirror_diagnostic_save(&db, drilling, vec![positive], true).await.unwrap();
+            update(&db, drilling, 90, json!({"bohrkern":null})).await.unwrap();
+            let blocked = mirror_diagnostic_save_recovering(&db, core, vec![old.clone()], true, Some(&archive)).await.unwrap_err();
+            assert!(blocked.contains("ausstehende Verknüpfungsänderungen"));
+            // Return the positive record to its server value, then remove the
+            // test fixture before the separate live-reference case.
+            update(&db, drilling, 90, json!({"bohrkern":14})).await.unwrap();
+            delete(&db, drilling, 90).await.unwrap();
+            // Live references remain protected even for never-sent creates.
+            let linked = create(&db, drilling, json!({"datum":"2026-12-11","bohrkern":14})).await.unwrap();
+            let blocked = mirror_diagnostic_save_recovering(&db, core, vec![old], true, Some(&archive)).await.unwrap_err();
+            assert!(blocked.contains("verweist auf ID 14"));
+            assert_eq!(get(&db, drilling, linked["id"].as_i64().unwrap()).await.unwrap()["bohrkern"], json!(14));
+            assert_eq!(get(&db, core, 14).await.unwrap()["name"], json!("Server core"));
+            assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 1);
+            std::fs::remove_dir_all(archive).unwrap();
+        });
+    }
+
+    #[test]
+    fn diagnostic_online_mirror_is_atomic_and_refuses_id_collision() {
+        tauri::async_runtime::block_on(async {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .in_memory(true).foreign_keys(true);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+                .connect_with(options).await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+            let projekt = crate::services::domain_service::resource("Projekt").unwrap();
+            let bauwerk = crate::services::domain_service::resource("Bauwerk").unwrap();
+            let stelle = crate::services::domain_service::resource("Untersuchungsstelle").unwrap();
+            let p = create(&db, projekt, json!({"name":"Testprojekt","projektnummer":"T-1","bezeichnung":"Test"})).await.unwrap();
+            let b = create(&db, bauwerk, json!({"bezeichnung":"Testbauwerk","projekt":[p["id"]]})).await.unwrap();
+            let row = json!({"id":42,"name":"Pfeiler","bemerkung":"","bauwerk":b["id"],"projekt":p["id"],"media":[]});
+            assert_eq!(mirror_diagnostic_save(&db, stelle, vec![row.clone()], true).await.unwrap().written, 1);
+            assert!(mirror_diagnostic_save(&db, stelle, vec![row.clone()], true).await.is_err());
+            let mut bad = row.clone();
+            bad["name"] = json!("Should roll back");
+            bad["media"] = json!([999999]);
+            assert!(mirror_diagnostic_save(&db, stelle, vec![bad], false).await.is_err());
+            assert_eq!(get(&db, stelle, 42).await.unwrap()["name"], json!("Pfeiler"));
+        });
+    }
+
+    #[test]
+    fn offline_investigation_attachments_are_linked_and_tracked() {
+        tauri::async_runtime::block_on(async {
+            use crate::{services::domain_service as domain, repositories::sync_repository as sync};
+            let options = sqlx::sqlite::SqliteConnectOptions::new().in_memory(true).foreign_keys(true);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+                .connect_with(options).await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+            let p = create(&db, domain::resource("Projekt").unwrap(), json!({"name":"P", "projektnummer":"P1", "bezeichnung":"P"})).await.unwrap();
+            let b = create(&db, domain::resource("Bauwerk").unwrap(), json!({"bezeichnung":"B", "projekt":[p["id"]]})).await.unwrap();
+            let stelle = create(&db, domain::resource("Untersuchungsstelle").unwrap(), json!({"name":"S", "bauwerk":b["id"], "projekt":p["id"]})).await.unwrap();
+            let chloride = domain::resource("Chloridanalyse").unwrap();
+            let drilling = domain::resource("Kernbohrung").unwrap();
+            let local_chlor = create(&db, chloride, json!({"datum":"2026-12-10", "bauwerk":b["id"], "projekt":p["id"], "untersuchungsstelle":stelle["id"]})).await.unwrap();
+            let local_core = create(&db, drilling, json!({"datum":"2026-12-10", "bauwerk":b["id"], "projekt":p["id"], "untersuchungsstelle":stelle["id"]})).await.unwrap();
+            // Make a positive-ID, clean local snapshot as if downloaded from Django.
+            let mut positive = local_chlor.clone(); positive["id"] = json!(9);
+            import(&db, chloride, vec![positive.clone()]).await.unwrap();
+            let report = create_investigation_attachment(&db, json!({"name":"Report", "datei":"local-media/test.pdf", "media_type":"document", "file_format":"pdf", "model_name":"chloridanalyse", "model_pk":9}), "pruefberichte").await.unwrap();
+            let image = create_investigation_attachment(&db, json!({"name":"Photo", "datei":"local-media/test.jpg", "media_type":"image", "model_name":"kernbohrung", "model_pk":local_core["id"]}), "bilder").await.unwrap();
+            let chloride_photo = create_investigation_attachment(&db, json!({"name":"Chloride photo", "datei":"local-media/chloride.png", "media_type":"image", "model_name":"chloridanalyse", "model_pk":9}), "bilder").await.unwrap();
+            let report_id = report["id"].as_i64().unwrap();
+            let image_id = image["id"].as_i64().unwrap();
+            let chloride_photo_id = chloride_photo["id"].as_i64().unwrap();
+            assert!(report_id < 0 && image_id < report_id && chloride_photo_id < image_id);
+            assert_eq!(get(&db, chloride, 9).await.unwrap()["bilder"], json!([chloride_photo_id]));
+            assert_eq!(get(&db, domain::resource("Media").unwrap(), chloride_photo_id).await.unwrap()["media_type"], json!("image"));
+            assert_eq!(report["media_type"], json!("document"));
+            assert_eq!(report["file_format"], json!("pdf"));
+            assert_eq!(report["bauwerk"], b["id"]);
+            assert_eq!(get(&db, chloride, 9).await.unwrap()["pruefberichte"], json!([report_id]));
+            assert_eq!(get(&db, drilling, local_core["id"].as_i64().unwrap()).await.unwrap()["bilder"], json!([image_id]));
+            assert_eq!(sync::keep_local_reason(&db, chloride.table, 9).await.unwrap(), Some("changes"));
+            let unchanged = mirror(&db, chloride, vec![positive], false).await.unwrap();
+            assert_eq!(unchanged.written, 0);
+            assert_eq!(get(&db, chloride, 9).await.unwrap()["pruefberichte"], json!([report_id]));
+            // Unlink preserves the physical media reference for recovery/synchronization.
+            update(&db, chloride, 9, json!({"pruefberichte":[]})).await.unwrap();
+            assert_eq!(get(&db, chloride, 9).await.unwrap()["pruefberichte"], json!([]));
+            let media = domain::resource("Media").unwrap();
+            assert_eq!(get(&db, media, report_id).await.unwrap()["datei"], json!("local-media/test.pdf"));
+            let count = list(&db, media, vec![]).await.unwrap().len();
+            assert!(create_investigation_attachment(&db, json!({"name":"Bad", "datei":"local-media/bad.jpg", "media_type":"image", "model_name":"kernbohrung", "model_pk":99999}), "bilder").await.is_err());
+            assert_eq!(list(&db, media, vec![]).await.unwrap().len(), count);
+        });
+    }
+
+    #[test]
+    fn nullable_document_preview_is_imported_as_empty_string() {
+        tauri::async_runtime::block_on(async {
+            let options = sqlx::sqlite::SqliteConnectOptions::new().in_memory(true).foreign_keys(true);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+                .connect_with(options).await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+            let media = crate::services::domain_service::resource("Media").unwrap();
+            let row = json!({"id":28, "name":"Report", "beschreibung":null,
+                "local_id":null, "datei":"http://localhost/report.pdf", "hochgeladen_von":null,
+                "hochgeladen_am":"2026-12-10T12:00:00Z", "zuletzt_geaendert_am":"2026-12-10T12:00:00Z",
+                "model_name":"chloridanalyse", "model_pk":9, "bauwerk":null,
+                "media_type":"document", "file_format":"pdf", "preview":"", "preview_image":null});
+            import(&db, media, vec![row]).await.unwrap();
+            let saved = get(&db, media, 28).await.unwrap();
+            assert_eq!(saved["preview_image"], json!(""));
+            assert_eq!(saved["beschreibung"], json!(""));
+            assert_eq!(saved["hochgeladen_von"], json!(""));
+            assert_eq!(saved["file_format"], json!("pdf"));
+            assert!(saved["local_id"].is_null());
+            assert!(saved["bauwerk"].is_null());
+            assert_eq!(normalize_media_blank("bauwerksdiagnostik_media", "name", Value::Null), Value::Null);
         });
     }
 

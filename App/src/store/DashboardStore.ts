@@ -38,16 +38,14 @@ export const useDashboardStore = defineStore('dashboard', () => {
 
   function markServerError(cause: unknown): void {
     online.value = navigator.onLine;
-    serverState.value = !online.value ? 'offline' :
-      cause instanceof ServerHttpError && [401, 403].includes(cause.statusCode)
-        ? 'unauthorized' : 'unavailable';
+    serverState.value = cause instanceof ServerHttpError && [401, 403].includes(cause.statusCode)
+      ? 'unauthorized' : !online.value ? 'offline' : 'unavailable';
   }
 
   // Connectivity probing is independent of catalog checks and local SQLite work.
   // In particular, an in-progress "Updates prüfen" must not block this probe.
   async function checkServerAvailability(): Promise<void> {
     online.value = navigator.onLine;
-    if (!online.value) { serverState.value = 'offline'; return; }
     if (probing.value) return;
     probing.value = true;
     // Keep the last confirmed status visible during periodic re-checks.
@@ -55,7 +53,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     try {
       await probeDjangoServer();
       online.value = navigator.onLine;
-      serverState.value = online.value ? 'available' : 'offline';
+      serverState.value = 'available';
       if (notice.value === 'Serverprüfung fehlgeschlagen. Lokale Daten bleiben verfügbar.' ||
           notice.value === 'Server erreichbar, aber Zugriff nicht erlaubt.') {
         notice.value = '';
@@ -67,7 +65,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
   // Compare server catalog only; never change local Bauwerke or offline edits.
   async function checkForUpdates(): Promise<void> {
     online.value = navigator.onLine;
-    if (!online.value) { serverState.value = 'offline'; return; }
     if (checking.value) return;
     checking.value = true;
     notice.value = '';
@@ -76,7 +73,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     try {
       records = await fetchServerBauwerke();
       online.value = navigator.onLine;
-      serverState.value = online.value ? 'available' : 'offline';
+      serverState.value = 'available';
     } catch (cause) {
       markServerError(cause);
       const unauthorized = cause instanceof ServerHttpError && [401, 403].includes(cause.statusCode);

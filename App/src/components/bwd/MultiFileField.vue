@@ -5,14 +5,14 @@
     <v-sheet>
         <v-row>
             <v-col cols="12" md="12">
-                <v-dialog v-model="addDialog" transition="dialog-bottom-transition" max-width="800px">
+                <v-dialog v-model="addDialog" :persistent="uploading" transition="dialog-bottom-transition" max-width="800px">
                     <template v-slot:activator="{ props: activatorProps }">
                         <div class="d-flex justify-center">
-                            <v-btn v-bind="activatorProps" text="+" color="primary" :disabled="!props.enabled" title="Datei hinzufügen"></v-btn>
+                            <v-btn v-bind="activatorProps" text="+" color="primary" :disabled="!props.enabled || uploading" title="Datei hinzufügen"></v-btn>
                         </div>
                     </template>
 
-                    <template v-slot:default="{ isActive }">
+                    <template v-slot:default>
                         <v-card>
                             <v-card-title>
                                 <span class="headline">Datei hinzufügen</span>
@@ -30,7 +30,7 @@
                                             outlined></v-text-field>
                                         <v-text-field v-model="newFile.beschreibung" label="Beschreibung" class="text-card"
                                             outlined></v-text-field>
-                                        <v-file-input v-model="newFile.file" label="Datei" counter multiple
+                                        <v-file-input v-model="newFile.file" label="Datei" counter
                                             show-size></v-file-input>
                                     </v-window-item>
                                     
@@ -43,6 +43,8 @@
                                             outlined placeholder="https://beispiel.com/datei.pdf"></v-text-field>
                                     </v-window-item>
                                 </v-window>
+                                <v-alert v-if="uploading" type="info" variant="tonal">Datei wird gespeichert. Bitte nicht erneut hochladen.</v-alert>
+                                <v-alert v-if="slowUpload" type="warning" variant="tonal">Speichern dauert länger als erwartet. Status in der Entwicklerkonsole unter [GATE media] prüfen.</v-alert>
                                 <v-alert v-if="errorMessage" type="error" variant="tonal" density="compact">
                                     {{ errorMessage }}
                                 </v-alert>
@@ -51,9 +53,9 @@
                             <v-card-actions>
                                 <v-spacer></v-spacer>
                                 <v-btn color="blue darken-1" variant="text"
-                                    @click="isActive.value = false">Abbrechen</v-btn>
-                                <v-btn color="blue darken-1" variant="text" :loading="uploading" :disabled="!props.enabled"
-                                    @click="handleAddFile(isActive)">
+                                    :disabled="uploading" @click="addDialog = false">Abbrechen</v-btn>
+                                <v-btn color="blue darken-1" variant="text" :loading="uploading" :disabled="!props.enabled || uploading"
+                                    @click="handleAddFile">
                                     Hinzufügen
                                 </v-btn>
                             </v-card-actions>
@@ -93,7 +95,8 @@
                                     <v-toolbar :title="file.name"></v-toolbar>
 
                                     <v-card-text>
-                                        <div v-if="!contentUrls[file.id]" class="d-flex justify-center pa-8">
+                                        <v-alert v-if="contentErrors[file.id]" type="error" variant="tonal">{{ contentErrors[file.id] }}</v-alert>
+                                        <div v-else-if="!contentUrls[file.id]" class="d-flex justify-center pa-8">
                                             <v-progress-circular indeterminate color="primary"></v-progress-circular>
                                         </div>
                                         <div v-else-if="getFileExtension(file.datei) === 'pdf'">
@@ -167,6 +170,7 @@ import { useRoute } from 'vue-router';
 import { useDisplay } from 'vuetify';
 import { mdiChevronDown, mdiChevronUp, mdiDownload } from '@mdi/js';
 import { apiConnector } from '@/utils/ApiConnector';
+import { getErrorMessage } from '@/utils/errors';
 import { useUvImages } from '@/composables/useUvImages';
 import { downloadMediaOriginal } from '@/components/bwd/media/annotatedImageExport';
 import { formatDate, getFileExtension, getFileIcon, isImageFile } from '@/components/bwd/fileFieldHelpers';
@@ -178,6 +182,7 @@ const show = ref<{ [key: number]: boolean }>({});
 const uploadMode = ref('file'); // 'file' or 'link'
 const addDialog = ref(false);
 const uploading = ref(false);
+const slowUpload = ref(false);
 const errorMessage = ref('');
 const route = useRoute();
 const { mobile } = useDisplay();
@@ -215,6 +220,7 @@ export interface IFiles {
 
 const files = ref<IFiles[]>([]);
 const contentUrls = ref<Record<number, string>>({});
+const contentErrors = ref<Record<number, string>>({});
 
 // Blob URLs for the image previews (in-memory vue-query cache)
 const previewIds = computed(() => files.value.filter((file) => isImageFile(file.datei)).map((file) => file.id));
@@ -263,10 +269,12 @@ async function loadContent(file: IFiles) {
     if (contentUrls.value[file.id]) {
         return;
     }
+    delete contentErrors.value[file.id];
     try {
         contentUrls.value[file.id] = await apiConnector.getMediaContentAsBlobURL(file.id);
     } catch (error) {
         console.error('Error loading file content:', error);
+        contentErrors.value[file.id] = getErrorMessage(error, 'Datei ist nicht lokal verfügbar.');
     }
 }
 
@@ -279,11 +287,14 @@ async function downloadFile(file: IFiles) {
 }
 
 
-async function handleAddFile(dialogRef: any) {
-    if (!props.enabled) {
+async function handleAddFile() {
+    if (!props.enabled || uploading.value) {
         return;
     }
     errorMessage.value = '';
+    uploading.value = true;
+    slowUpload.value = false;
+    const timer = setTimeout(() => { slowUpload.value = true; }, 15_000);
     try {
         let data: any;
 
@@ -367,24 +378,26 @@ async function handleAddFile(dialogRef: any) {
         // Call the parent's upload handler
         if (props.onUploadFile) {
             uploading.value = true;
+            console.info("[GATE media] report dialog: submit");
             const success = await props.onUploadFile(data);
             if (success) {
                 // Reset form and close on success
                 newFile.value = { name: "", file: null, beschreibung: "", link: "" };
                 uploadMode.value = 'file';
-                dialogRef.value = false;
+                addDialog.value = false;
                 fetchFiles();
             } else {
                 errorMessage.value = 'Fehler beim Hinzufügen der Datei.';
             }
         } else {
-            console.error("Upload handler is not defined.");
-            return;
+            throw new Error("Datei-Upload ist nicht mit der Untersuchung verbunden.");
         }
     } catch (error) {
-        console.error("Add file error:", error);
-        errorMessage.value = 'Fehler beim Hinzufügen der Datei.';
+        console.error("[GATE media] report dialog: failed", error);
+        errorMessage.value = getErrorMessage(error, 'Fehler beim Hinzufügen der Datei.');
     } finally {
+        clearTimeout(timer);
+        slowUpload.value = false;
         uploading.value = false;
     }
 }

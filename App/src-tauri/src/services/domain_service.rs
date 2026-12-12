@@ -142,6 +142,44 @@ pub fn sync_spec(table: &str) -> Option<SyncSpec> {
     Some(SyncSpec { endpoint, create_endpoint, fields })
 }
 
+/// Local-save tracking contract. A point can be queued safely before its
+/// server synchronization endpoint and dependency remapping are implemented.
+pub const STELLE_TABLE: &str = "bauwerksdiagnostik_untersuchungsstelle";
+const STELLE_LOCAL_FIELDS: &[&str] = &[
+    "name", "bemerkung", "lagenbezugHoehe", "hoehe", "lagenbezugAbstand1",
+    "abstand1", "lagenbezugAbstand2", "abstand2", "bauwerk", "projekt",
+];
+pub const BOHRKERN_TABLE: &str = "bauwerksdiagnostik_bohrkern";
+pub const PROBE_TABLE: &str = "bauwerksdiagnostik_probe";
+const BOHRKERN_LOCAL_FIELDS: &[&str] = &["name", "anzahlProben", "material"];
+const PROBE_LOCAL_FIELDS: &[&str] = &["probenbezeichnung", "bemerkung", "probendurchmesser", "probenlaenge",
+    "entnahmetiefeVon", "entnahmetiefeBis", "bauwerk_id", "projekt_id", "bohrkern", "material"];
+// Local attachment fields are deliberately separate from the server sync contract.
+// The sync integrator must handle binary upload and ID remapping before transmission.
+const KERN_LOCAL_FIELDS: &[&str] = &[
+    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen",
+    "untersuchungsstelle", "projekt", "bauwerk", "durchmesser", "bohrlaenge", "neigungswinkel",
+    "kuehlung", "verschlussmaterial", "bohrkern", "schichtaufbau", "bewehrungAngeschnitten",
+    "kernVollstaendig", "bilder", "titelBild", "bearbeiter",
+];
+const CHLOR_LOCAL_FIELDS: &[&str] = &[
+    "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen",
+    "untersuchungsstelle", "projekt", "bauwerk", "probe", "pruefstelle", "analyseverfahren",
+    "chloridgehaltZement", "zementgehaltAnnahme", "grenzwertUeberschritten",
+    "bilder", "titelBild", "pruefberichte", "bearbeiter",
+];
+pub const MEDIA_TABLE: &str = "bauwerksdiagnostik_media";
+const MEDIA_LOCAL_FIELDS: &[&str] = &["name", "beschreibung", "local_id"];
+pub fn local_change_fields(table: &str) -> Option<&'static [&'static str]> {
+    if table == STELLE_TABLE { Some(STELLE_LOCAL_FIELDS) }
+    else if table == BOHRKERN_TABLE { Some(BOHRKERN_LOCAL_FIELDS) }
+    else if table == PROBE_TABLE { Some(PROBE_LOCAL_FIELDS) }
+    else if table == "bauwerksdiagnostik_kernbohrung" { Some(KERN_LOCAL_FIELDS) }
+    else if table == "bauwerksdiagnostik_chloridanalyse" { Some(CHLOR_LOCAL_FIELDS) }
+    else if table == MEDIA_TABLE { Some(MEDIA_LOCAL_FIELDS) }
+    else { sync_spec(table).map(|spec| spec.fields) }
+}
+
 pub fn json_field(name: &str) -> bool {
     matches!(name, "risse" | "messreihe" | "schichtaufbau" | "historie" | "drawing" | "exif" | "measurement_data")
 }
@@ -152,6 +190,21 @@ pub fn column_to_api(name: &str) -> String {
 
 pub fn api_to_column_value<'a>(payload: &'a serde_json::Map<String, serde_json::Value>, col: &str) -> Option<&'a serde_json::Value> {
     payload.get(col).or_else(|| col.strip_suffix("_id").and_then(|key| payload.get(key)))
+}
+
+/// Bauwerk data is authored on Django. Downloads and server mirrors bypass
+/// this local user-write validation and remain available for offline reading.
+pub fn ensure_local_write_allowed(spec: DomainResource) -> Result<(), String> {
+    if spec.table == "assetverwaltung_bauwerk" {
+        return Err("Bauwerke können nur online angelegt oder geändert werden.".into());
+    }
+    if spec.table == "assetverwaltung_projekt" {
+        return Err("Projekte können nur online angelegt oder geändert werden.".into());
+    }
+    if spec.table == "bauwerksdiagnostik_material" {
+        return Err("Materialstammdaten können nur online geändert werden.".into());
+    }
+    Ok(())
 }
 
 /// Business rules for existing diagnostic forms, separate from IPC and SQL.
@@ -166,6 +219,7 @@ pub async fn prepare_for_save(
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
     use serde_json::Value;
     use crate::entities;
+    ensure_local_write_allowed(spec)?;
     let mut data = payload.as_object().ok_or("Expected object")?.clone();
     let diagnostic = matches!(spec.table,
         "bauwerksdiagnostik_rissbreitenmessung" |
@@ -176,9 +230,16 @@ pub async fn prepare_for_save(
     );
     if creating && diagnostic {
         for key in ["bauwerk", "projekt", "untersuchungsstelle"] {
-            if !data.get(key).and_then(Value::as_i64).is_some_and(|v| v > 0) {
+            if !data.get(key).and_then(Value::as_i64).is_some_and(|v| if key == "untersuchungsstelle" { v != 0 } else { v > 0 }) {
                 return Err(format!("New diagnostic record requires {key}"));
             }
+        }
+        let parent = entities::bauwerksdiagnostik_untersuchungsstelle::Entity::find_by_id(
+            data["untersuchungsstelle"].as_i64().unwrap())
+            .one(db).await.map_err(|e| e.to_string())?.ok_or("Untersuchungsstelle nicht gefunden")?;
+        if Some(parent.bauwerk_id) != data["bauwerk"].as_i64()
+            || parent.projekt_id != data["projekt"].as_i64() {
+            return Err("Untersuchungsstelle gehört nicht zu diesem Bauwerk/Projekt".into());
         }
         let order = data.get("sort_order").and_then(Value::as_i64).unwrap_or(0);
         if order <= 0 {
@@ -209,18 +270,75 @@ pub async fn prepare_for_save(
             data.insert("sort_order".into(), Value::from(max_order + 1));
         }
     }
-    if creating && spec.table == "bauwerksdiagnostik_untersuchungsstelle" {
+    if spec.table == STELLE_TABLE && (creating || data.contains_key("name")) {
         if data.get("name").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
             return Err("Untersuchungsstelle requires a name".into());
         }
-        if !data.get("bauwerk").and_then(Value::as_i64).is_some_and(|v|v>0) {
+        if creating && !data.get("bauwerk").and_then(Value::as_i64).is_some_and(|v|v>0) {
             return Err("Untersuchungsstelle requires a Bauwerk".into());
         }
     }
-    if creating && spec.table == "bauwerksdiagnostik_material" {
-        if data.get("name").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
-            return Err("Material requires a name".into());
+    if creating && spec.table == STELLE_TABLE {
+        let bauwerk_id = data["bauwerk"].as_i64().ok_or("Ungültiges Bauwerk")?;
+        if entities::assetverwaltung_bauwerk::Entity::find_by_id(bauwerk_id)
+            .one(db).await.map_err(|e| e.to_string())?.is_none() {
+            return Err("Bauwerk nicht lokal verfügbar".into());
+        }
+        if let Some(project) = data.get("projekt").filter(|v| !v.is_null()) {
+            let id = project.as_i64().filter(|v| *v > 0).ok_or("Ungültiges Projekt")?;
+            use entities::assetverwaltung_bauwerk_projekt as link;
+            if link::Entity::find().filter(link::Column::BauwerkId.eq(bauwerk_id))
+                .filter(link::Column::ProjektId.eq(id)).one(db).await.map_err(|e| e.to_string())?.is_none() {
+                return Err("Projekt gehört nicht zu diesem Bauwerk".into());
+            }
+        }
+    }
+    if matches!(spec.table, BOHRKERN_TABLE | PROBE_TABLE) {
+        let name_key = if spec.table == BOHRKERN_TABLE { "name" } else { "probenbezeichnung" };
+        if (creating || data.contains_key(name_key)) && data.get(name_key).and_then(Value::as_str).unwrap_or("").trim().is_empty() {
+            return Err("Bezeichnung darf nicht leer sein".into());
+        }
+        if let Some(materials) = data.get_mut("material") {
+            let mut ids = materials.as_array().ok_or("Material muss eine Liste sein")?.iter()
+                .map(|v| v.as_i64().filter(|id| *id > 0).ok_or("Ungültige Material-ID"))
+                .collect::<Result<Vec<_>, _>>()?;
+            ids.sort_unstable(); ids.dedup();
+            for id in &ids {
+                if entities::bauwerksdiagnostik_material::Entity::find_by_id(*id)
+                    .one(db).await.map_err(|e| e.to_string())?.is_none() {
+                    return Err(format!("Material {id} nicht lokal verfügbar"));
+                }
+            }
+            *materials = serde_json::json!(ids);
+        }
+        if creating && spec.table == PROBE_TABLE {
+            let building = data.get("bauwerk_id").and_then(Value::as_i64).filter(|id| *id > 0).ok_or("Bauwerk fehlt")?;
+            let project = data.get("projekt_id").and_then(Value::as_i64).filter(|id| *id > 0).ok_or("Projekt fehlt")?;
+            use entities::assetverwaltung_bauwerk_projekt as link;
+            if link::Entity::find().filter(link::Column::BauwerkId.eq(building))
+                .filter(link::Column::ProjektId.eq(project)).one(db).await.map_err(|e| e.to_string())?.is_none() {
+                return Err("Projekt gehört nicht zu diesem Bauwerk".into());
+            }
         }
     }
     Ok(Value::Object(data))
+}
+
+#[cfg(test)]
+mod online_bauwerk_tests {
+    use super::*;
+
+    #[test]
+    fn bauwerk_local_user_writes_are_rejected() {
+        for name in ["Bauwerk", "bauwerk", " BAUWERK ", "Projekt", "projekt", "Material"] {
+            assert!(ensure_local_write_allowed(resource(name).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn diagnostic_local_write_policy_is_unchanged() {
+        for name in ["Untersuchungsstelle", "Kernbohrung", "Chloridanalyse", "Bohrkern"] {
+            assert!(ensure_local_write_allowed(resource(name).unwrap()).is_ok());
+        }
+    }
 }

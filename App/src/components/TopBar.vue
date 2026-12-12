@@ -13,8 +13,6 @@
       />
     </template>
     <v-spacer></v-spacer>
-
-
     <!-- Bauwerkswahl Button -->
   <v-btn icon :to="{ name: 'bauwerkswahl' }" :active=false>
     <v-icon color="primary" :icon="mdiHome" />
@@ -64,7 +62,8 @@
 <script lang="ts" setup>
 import { mdiAccount, mdiHome, mdiThemeLightDark, mdiMenu, mdiLogout } from '@mdi/js';
 import { useDisplay } from 'vuetify';
-import { computed, ref } from 'vue';
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
+import { useDashboardStore } from '@/store/DashboardStore';
 import { useTheme } from 'vuetify';
 import { useRouter } from 'vue-router';
 import { logout } from '@/services/auth';
@@ -77,6 +76,18 @@ const props = defineProps<{
   toggleDrawer: () => void
 }>();
 
+const dashboard = useDashboardStore();
+const checkConnection = () => { void dashboard.checkServerAvailability(); };
+let monitor: ReturnType<typeof setInterval> | undefined;
+onMounted(() => {
+  checkConnection();
+  monitor = setInterval(checkConnection, 10000);
+  for (const event of ['online', 'offline', 'focus']) window.addEventListener(event, checkConnection);
+});
+onBeforeUnmount(() => {
+  if (monitor) clearInterval(monitor);
+  for (const event of ['online', 'offline', 'focus']) window.removeEventListener(event, checkConnection);
+});
 const theme = useTheme()
 
 const { width } = useDisplay();

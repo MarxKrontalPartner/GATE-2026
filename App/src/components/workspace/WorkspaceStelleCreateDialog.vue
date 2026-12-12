@@ -3,7 +3,7 @@
     aria-label="Untersuchungsstelle hinzufügen" @update:model-value="onDialogChange">
     <v-card class="gate-workspace-create-dialog">
       <v-card-title>Neue Untersuchungsstelle</v-card-title>
-      <v-card-subtitle>Für dieses Bauwerk anlegen · lokal speicherbar</v-card-subtitle>
+      <v-card-subtitle>Für dieses Bauwerk lokal anlegen · Übertragung durch Synchronisierung</v-card-subtitle>
       <v-card-text>
         <v-form ref="formRef" @submit.prevent="submit">
           <v-text-field v-model="name" label="Name *" variant="outlined"
@@ -27,7 +27,7 @@
       </v-card-text>
       <v-card-actions class="gate-workspace-create-dialog__actions">
         <GateActionButton intent="quiet" :disabled="saving" @click="$emit('close')">Abbrechen</GateActionButton>
-        <GateActionButton intent="primary" :loading="saving" :disabled="saving || !projekte.length"
+        <GateActionButton intent="primary" :loading="saving" :disabled="saving || serverAlreadySaved || !projekte.length"
           :prepend-icon="mdiPlus" @click="submit">Hinzufügen</GateActionButton>
       </v-card-actions>
     </v-card>
@@ -38,7 +38,7 @@ import { computed, ref, watch } from 'vue';
 import { mdiPlus } from '@mdi/js';
 import type { IProjekt } from '@/types/apiInterfaces';
 import { GateActionButton } from '@/components/common';
-import { getErrorMessage } from '@/utils/errors';
+import { ServerSavedLocalMirrorError, getErrorMessage } from '@/utils/errors';
 import { useWorkspaceStelleCreate } from '@/composables/bwd/useWorkspaceStelleCreate';
 
 const props = withDefaults(defineProps<{
@@ -54,6 +54,7 @@ const name = ref('');
 const bemerkung = ref('');
 const selectedProjectId = ref<number | null>(null);
 const error = ref('');
+const serverAlreadySaved = ref(false);
 const projectOptions = computed(() => props.projekte.map(project => ({
   value: project.id,
   title: `${project.projektnummer} · ${project.name}`,
@@ -68,10 +69,11 @@ watch(() => props.open, open => {
   selectedProjectId.value = props.projektId !== null && props.projekte.some(p => p.id === props.projektId)
     ? props.projektId : props.projekte.length === 1 ? props.projekte[0]!.id : null;
   error.value = '';
+  serverAlreadySaved.value = false;
 });
 function onDialogChange(open: boolean) { if (!open && !saving.value) emit('close'); }
 async function submit() {
-  if (saving.value) return;
+  if (saving.value || serverAlreadySaved.value) return;
   error.value = '';
   const validation = await formRef.value?.validate();
   if (!validation?.valid || selectedProjectId.value === null) {
@@ -84,6 +86,7 @@ async function submit() {
     emit('close');
     emit('created');
   } catch (cause) {
+    if (cause instanceof ServerSavedLocalMirrorError) serverAlreadySaved.value = true;
     error.value = getErrorMessage(cause, 'Untersuchungsstelle konnte nicht gespeichert werden.');
   }
 }

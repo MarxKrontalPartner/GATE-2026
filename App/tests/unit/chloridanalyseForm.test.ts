@@ -71,3 +71,18 @@ describe('Chloridanalyse form (SeaORM / offline-first)', () => {
     expect(draft.grenzwertUeberschritten).toBeNull();
   });
 });
+
+it('retains a temporary local Probe reference', () => {
+  const draft = toChloridanalyseDraft({ datum: '2026-12-07', probe: -3 });
+  expect(validateChloridanalyseDraft(draft)).toBeNull();
+  expect(chloridanalysePatch(draft).probe).toBe(-3);
+});
+
+// Local media IDs are negative until the synchronization integration reconciles them.
+it('retains offline Prüfbericht IDs in the draft and read-back comparison', () => {
+  const draft = toChloridanalyseDraft({ datum: '2026-12-10', pruefberichte: [-3, 28, -3, 0, null], bearbeiter: [2, -1] });
+  expect(draft.pruefberichte).toEqual([-3, 28]);
+  expect(draft.bearbeiter).toEqual([2]);
+  expect(chloridanalysePatch(draft).pruefberichte).toEqual([-3, 28]);
+  expect(chloridanalysePersistenceDifferences(draft, { ...chloridanalysePatch(draft), pruefberichte: [28, -3] })).toEqual([]);
+});

@@ -1,6 +1,6 @@
 //! Tauri IPC boundary: no database SQL or business rules here.
 use serde_json::Value;
-use tauri::State;
+use tauri::{State, Manager};
 use crate::{db::ClientDb, repositories::domain_repository as repo, services::{domain_service, media_service}};
 
 #[tauri::command]
@@ -46,9 +46,17 @@ pub async fn local_import(db: State<'_, ClientDb>, resource: String, records: Ve
 /// `online_save`: true after the user saved online (overwrite, clear unsent changes),
 /// false for downloads (records with unsent changes or a conflict are kept).
 #[tauri::command]
-pub async fn local_mirror(db: State<'_, ClientDb>, resource: String, records: Vec<Value>,
-    online_save: Option<bool>) -> Result<repo::MirrorResult,String> {
-    repo::mirror(&db.0, domain_service::resource(&resource)?, records, online_save.unwrap_or(false)).await
+pub async fn local_mirror(app: tauri::AppHandle, db: State<'_, ClientDb>, resource: String, records: Vec<Value>,
+    online_save: Option<bool>, strict_create: Option<bool>, recover_collision: Option<bool>) -> Result<repo::MirrorResult,String> {
+    let spec = domain_service::resource(&resource)?;
+    if let Some(creating) = strict_create {
+        if creating && recover_collision.unwrap_or(false) && matches!(spec.table, "bauwerksdiagnostik_bohrkern" | "bauwerksdiagnostik_probe" | "bauwerksdiagnostik_material") {
+            let archive = app.path().app_data_dir().map_err(|e| e.to_string())?.join("id-collision-backups");
+            return repo::mirror_diagnostic_save_recovering(&db.0, spec, records, true, Some(&archive)).await;
+        }
+        return repo::mirror_diagnostic_save(&db.0, spec, records, creating).await;
+    }
+    repo::mirror(&db.0, spec, records, online_save.unwrap_or(false)).await
 }
 #[tauri::command]
 pub async fn local_import_links(db: State<'_, ClientDb>, resource: String, records: Vec<Value>) -> Result<(),String> {
@@ -79,4 +87,11 @@ pub async fn local_create_or_link_bohrkern(
     crate::repositories::kernbohrung_repository::create_or_link(
         &db.0, kernbohrung_id, &name, existing_bohrkern_id
     ).await
+}
+
+/// Check whether a local record has edits that must be synchronized first.
+#[tauri::command]
+pub async fn local_pending_reason(db: State<'_, ClientDb>, resource: String, id: i64) -> Result<Option<String>, String> {
+    let spec = domain_service::resource(&resource)?;
+    Ok(crate::repositories::sync_repository::keep_local_reason(&db.0, spec.table, id).await?.map(str::to_owned))
 }

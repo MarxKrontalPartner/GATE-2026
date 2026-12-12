@@ -1,17 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { shouldSaveKernbohrungLocally } from '@/utils/kernbohrungSaveRouting';
+import { shouldSaveDiagnosticLocally } from '@/utils/kernbohrungSaveRouting';
 
-describe('Kernbohrung measurement persistence routing', () => {
-  it('uses local SQLite for measurements even while the server is reachable', () => {
-    expect(shouldSaveKernbohrungLocally(true, false)).toBe(true);
+describe('Legacy routing outside local-first prototype', () => {
+  it('uses the server when reachable for a server record', () => {
+    expect(shouldSaveDiagnosticLocally(true, true, true, 5)).toBe(false);
   });
-
-  it('does not silently write non-synchronizable Bearbeiter changes offline', () => {
-    expect(shouldSaveKernbohrungLocally(true, true)).toBe(false);
+  it('uses local SQLite when offline or the record has a temporary ID', () => {
+    expect(shouldSaveDiagnosticLocally(true, true, false, 5)).toBe(true);
+    expect(shouldSaveDiagnosticLocally(true, true, true, -5)).toBe(true);
   });
-
+  it('does not silently write unsupported resources offline', () => {
+    expect(shouldSaveDiagnosticLocally(true, false, false, 5)).toBe(false);
+  });
   it('keeps browser mode on the normal Django API', () => {
-    expect(shouldSaveKernbohrungLocally(false, false)).toBe(false);
-    expect(shouldSaveKernbohrungLocally(false, true)).toBe(false);
+    expect(shouldSaveDiagnosticLocally(false, true, false)).toBe(false);
   });
 });

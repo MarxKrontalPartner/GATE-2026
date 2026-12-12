@@ -3,8 +3,8 @@
     <GateActionButton intent="quiet" :prepend-icon="mdiArrowLeft" @click="router.push({ name: 'bauwerkswahl' })">
       Zur Bauwerksliste
     </GateActionButton>
-    <GatePageHeader :title="bauwerk?.bezeichnung ?? 'Bauwerk'" subtitle="Bauwerksübersicht · Offline-Daten" />
-    <v-alert v-if="createdMessage" type="success" variant="tonal" closable class="mb-3"
+    <GatePageHeader :title="bauwerk?.bezeichnung ?? 'Bauwerk'" subtitle="Bauwerksübersicht" />
+    <v-alert v-if="createdMessage" :type="messageType" variant="tonal" closable class="mb-3"
       @click:close="createdMessage = ''">{{ createdMessage }}</v-alert>
     <v-progress-linear v-if="loading" color="primary" indeterminate aria-label="Bauwerk wird geladen" />
     <v-alert v-if="error" type="error" variant="outlined" class="mb-4">
@@ -19,7 +19,7 @@
         <v-chip variant="tonal" size="large">{{ projekte.length }} Projekte</v-chip>
         <v-chip variant="tonal" size="large">{{ stellenAnzahl }} Untersuchungsstellen</v-chip>
       </div>
-      <WorkspaceBauwerkInfo :bauwerk="bauwerk" />
+      <WorkspaceBauwerkInfo :bauwerk="bauwerk" @saved="onBauwerkSaved" />
       <section class="gate-workspace-section" aria-labelledby="gate-projects-heading">
         <div class="gate-workspace-section__heading">
           <div>
@@ -46,6 +46,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { mdiArrowLeft } from '@mdi/js';
 import { useBauwerkWorkspace } from '@/composables/useBauwerkWorkspace';
 import { useDashboardStore } from '@/store/DashboardStore';
+import { useBauwerkStore } from '@/store/BauwerkStore';
 import { GateActionButton, GatePageHeader, GateStatusChip, type GateStatus } from '@/components/common';
 import WorkspaceBauwerkInfo from '@/components/workspace/WorkspaceBauwerkInfo.vue';
 import WorkspaceProjectCard from '@/components/workspace/WorkspaceProjectCard.vue';
@@ -54,7 +55,9 @@ import WorkspaceStellenList from '@/components/workspace/WorkspaceStellenList.vu
 const route = useRoute();
 const router = useRouter();
 const createdMessage = ref('');
+const messageType = ref<'success' | 'warning'>('success');
 const dashboard = useDashboardStore();
+const bauwerkStore = useBauwerkStore();
 const bauwerkId = computed(() => Number(route.params.bauwerkId));
 const { bauwerk, projekte, untersuchungsstellen, stellenAnzahl, stellenFuerProjekt,
   loading, error, refresh } = useBauwerkWorkspace(bauwerkId);
@@ -67,11 +70,18 @@ const syncStatus = computed<GateStatus | null>(() => {
   return item.serverUpdateAvailable ? 'update-available' : 'synced';
 });
 onMounted(() => { void dashboard.loadLocal(); });
+async function onBauwerkSaved(warning: string | null) {
+  messageType.value = warning ? 'warning' : 'success';
+  createdMessage.value = warning ?? 'Bauwerk online gespeichert und lokal bestätigt.';
+  await Promise.allSettled([refresh(), dashboard.loadLocal(), bauwerkStore.setBauwerkList()]);
+  void dashboard.checkForUpdates();
+}
 function openProject(projectId: number) {
   void router.push({ name: 'BauwerkProjekt', params: { bauwerkId: String(bauwerkId.value), projektId: String(projectId) } });
 }
 function onStelleCreated() {
-  createdMessage.value = 'Untersuchungsstelle wurde lokal angelegt.';
+  messageType.value = 'success';
+  createdMessage.value = 'Untersuchungsstelle wurde angelegt.';
   void refresh();
 }
 </script>

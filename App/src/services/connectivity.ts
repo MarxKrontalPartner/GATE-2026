@@ -9,6 +9,8 @@ import { API_BASE_URL } from '@/config/apiBase';
 
 const CACHE_MS = 15_000;
 const PROBE_TIMEOUT_MS = 4_000;
+// main.ts installs authentication after module evaluation. Reachability is not authorization.
+const probeFetch = typeof window !== 'undefined' ? window.fetch.bind(window) : undefined;
 
 let serverOnline: boolean | null = null; // null = not checked yet
 let checkedAt = 0;
@@ -25,20 +27,27 @@ function setOnline(value: boolean): boolean {
 
 async function probe(): Promise<boolean> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    // Any HTTP answer means the server is reachable; only network errors do not.
-    await window.fetch(`${API_BASE_URL}/`, { method: 'GET', signal: controller.signal });
-    return true;
+    // Send the existing token when available, without waiting for token refresh.
+    // Any HTTP answer means the server is reachable (including HTTP 401).
+    const headers: Record<string, string> = {};
+    try { const token = localStorage.getItem('auth.access'); if (token) headers.Authorization = `Bearer ${token}`; } catch { /* storage may be unavailable */ }
+
+    return await Promise.race([
+      (probeFetch ?? window.fetch.bind(window))(`${API_BASE_URL}/assetverwaltung/bauwerk/`, { method: 'HEAD', headers, cache: 'no-store', signal: controller.signal }).then(() => true),
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(() => { resolve(false); controller.abort(); }, PROBE_TIMEOUT_MS);
+      }),
+    ]);
   } catch {
     return false;
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
 export async function isServerOnline(force = false): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return setOnline(false);
   if (!force && serverOnline !== null && Date.now() - checkedAt < CACHE_MS) return serverOnline;
   probing ??= probe().then((reachable) => {
     probing = null;
@@ -62,11 +71,11 @@ export function watchServer(intervalMs = 30_000): void {
   void isServerOnline(true);
   setInterval(() => void isServerOnline(true), intervalMs);
   window.addEventListener('online', () => void isServerOnline(true));
-  window.addEventListener('offline', () => markServerUnreachable());
+  window.addEventListener('offline', () => void isServerOnline(true));
 }
 
 /** Resources that can be changed without a server connection. */
-const OFFLINE_EDITABLE = ['rueckprallhammer', 'kernbohrung', 'rissbreitenmessung', 'chloridanalyse', 'druckfestigkeitspruefung'];
+const OFFLINE_EDITABLE = ['untersuchungsstelle', 'bohrkern', 'probe', 'rueckprallhammer', 'kernbohrung', 'rissbreitenmessung', 'chloridanalyse', 'druckfestigkeitspruefung'];
 
 export function isOfflineEditable(resource: string): boolean {
   return OFFLINE_EDITABLE.includes(resource.trim().toLowerCase());
@@ -77,7 +86,7 @@ export class OfflineWriteError extends Error {
     super(
       `Keine Verbindung zum Server: ${resource} kann offline nicht ` +
       `${operation === 'delete' ? 'gelöscht' : operation === 'create' ? 'angelegt' : 'geändert'} werden. ` +
-      'Offline können nur Untersuchungen (Rückprallhammer, Kernbohrung, Rissbreitenmessung, ' +
+      'Offline können Untersuchungsstellen und Untersuchungen (Rückprallhammer, Kernbohrung, Rissbreitenmessung, ' +
       'Chloridanalyse, Druckfestigkeitsprüfung) angelegt und bearbeitet werden.',
     );
     this.name = 'OfflineWriteError';

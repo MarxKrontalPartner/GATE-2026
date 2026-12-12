@@ -184,7 +184,7 @@ import { useUntersuchungenStore, type UntersuchungDetail, type UntersuchungListI
 import FeedbackFeedComponent from '@/components/FeedbackFeedComponent.vue'
 import { mdiPlus, mdiContentDuplicate } from '@mdi/js'
 import { apiConnector } from '@/utils/ApiConnector'
-import { getErrorMessage } from '@/utils/errors'
+import { ServerSavedLocalMirrorError, getErrorMessage } from '@/utils/errors'
 import { getMethodDisplayName, normalizeMethodKey } from '@/utils/UntersuchungsverfahrenRegistry'
 import type { IProjekt, IUntersuchungsstelle } from '@/types/apiInterfaces'
 import router from '@/router'
@@ -341,6 +341,7 @@ async function createNewUntersuchung() {
     feedbackStore.addSuccess(`${getMethodDisplayName(uType)} wurde erstellt.`, 'Speichern')
     await handleSelectUntersuchung(response.id, props.art, uType)
   } catch (error) {
+    if (error instanceof ServerSavedLocalMirrorError) dialog.value = false;
     console.error('Fehler beim Erstellen der Untersuchung:', error);
     feedbackStore.addError(getErrorMessage(error, 'Untersuchung konnte nicht erstellt werden'), 'Speichern');
   }

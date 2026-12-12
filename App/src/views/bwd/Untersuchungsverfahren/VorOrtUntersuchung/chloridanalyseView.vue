@@ -4,13 +4,13 @@
       Zur Untersuchungsstelle
     </GateActionButton>
     <GatePageHeader title="Chloridanalyse"
-      :subtitle="`Vor-Ort-Untersuchung · ID ${currentUntersuchung.id || '–'} · ${localMode() ? 'lokale SQLite-Datenbank' : 'Django-Server'}`">
+      :subtitle="`Vor-Ort-Untersuchung · ID ${currentUntersuchung.id || '–'} · ${localMode() ? 'Lokale Speicherung' : 'Nur Ansicht (Browser)'}`">
       <template #actions>
-        <GateActionButton v-if="!editing" intent="primary" :prepend-icon="mdiPencil" @click="startEditing">Bearbeiten</GateActionButton>
+        <GateActionButton v-if="!editing" intent="primary" :disabled="!localMode()" :prepend-icon="mdiPencil" @click="startEditing">Bearbeiten</GateActionButton>
         <template v-else>
-          <GateActionButton intent="quiet" :disabled="saving" @click="cancelEditing">Abbrechen</GateActionButton>
+          <GateActionButton intent="quiet" :disabled="saving || uploadingReport" @click="cancelEditing">Abbrechen</GateActionButton>
           <GateActionButton intent="primary" :prepend-icon="mdiContentSaveAll"
-            :loading="saving" :disabled="saving" @click="saveChanges">Speichern</GateActionButton>
+            :loading="saving" :disabled="saving || uploadingReport" @click="saveChanges">Speichern</GateActionButton>
         </template>
       </template>
     </GatePageHeader>
@@ -23,20 +23,12 @@
     <v-alert v-if="error" type="error" variant="tonal" role="alert" class="mb-4">{{ error }}</v-alert>
     <v-alert v-if="success" type="success" variant="tonal" role="status" class="mb-4">{{ success }}</v-alert>
     <v-alert v-if="editing" type="info" variant="tonal" class="mb-4">
-      Messwerte werden mit „Speichern“ übernommen und sind auch offline verfügbar.
-      Änderungen an Bearbeiter-Zuordnungen, neue Proben sowie neue Dateien benötigen eine Verbindung zum Server.
-    </v-alert>
-    <v-alert v-if="editing && !canEditServerRelations" type="warning" variant="tonal" class="mb-4">
-      Offline-Modus: Chloridwerte und die Zuordnung einer bereits gespeicherten Probe können lokal bearbeitet werden.
-      Neue Proben, Bearbeiter-Zuordnungen, Bilder und Prüfberichte sind erst bei Serververbindung möglich.
-    </v-alert>
-    <v-alert v-if="editing && unsyncedLocalRecord" type="info" variant="tonal" class="mb-4">
-      Diese Untersuchung wurde offline neu angelegt. Dateien können erst nach erfolgreicher Synchronisierung hinzugefügt werden.
+      Alle Diagnosedaten, Proben, Material- und Bearbeiter-Zuordnungen sowie Dateien werden lokal gespeichert, auch bei Serververbindung. Die Übertragung erfolgt nur über die Bauwerk-Synchronisierung.
     </v-alert>
 
     <div class="gate-chloridanalyse-page__sections">
       <InvestigationBasicsFields :draft="draft" :editing="editing" :people="people"
-        :allow-personnel-edit="canEditServerRelations && peopleWarning === '' && people.length > 0"
+        :allow-personnel-edit="peopleWarning === '' && people.length > 0"
         :people-loading="loadingPeople" :people-warning="peopleWarning"
         show-people-refresh @refresh-people="refreshPeople" />
 
@@ -51,7 +43,7 @@
               hint="Es werden Proben aus dem aktuellen Projekt und Bauwerk angeboten." persistent-hint />
           </v-col>
           <v-col cols="12" sm="4">
-            <GateActionButton v-if="editing" block intent="secondary" :prepend-icon="mdiPlus" :disabled="!canEditServerRelations"
+            <GateActionButton v-if="editing" block intent="secondary" :prepend-icon="mdiPlus"
               @click="probeDialog = true">Neue Probe</GateActionButton>
           </v-col>
         </v-row>
@@ -62,6 +54,11 @@
               Entnahmetiefe: {{ selectedProbe.entnahmetiefeVon ?? '–' }} – {{ selectedProbe.entnahmetiefeBis ?? '–' }} mm
             </div>
             <div v-if="selectedProbe.bemerkung">{{ selectedProbe.bemerkung }}</div>
+            <template v-if="probeEdit">
+              <v-text-field v-model="probeEdit.probenbezeichnung" label="Probenbezeichnung" variant="outlined" :readonly="!editing" />
+              <v-textarea v-model="probeEdit.bemerkung" label="Bemerkung" variant="outlined" :readonly="!editing" />
+              <MaterialsSelect v-model="probeEdit.material" :enabled="editing" :local-only="true" variant="outlined" />
+            </template>
             <div>Bohrkern: {{ selectedCore?.name || (selectedProbe.bohrkern ? `ID ${selectedProbe.bohrkern}` : 'Nicht zugeordnet') }}</div>
           </v-card-text>
         </v-card>
@@ -96,32 +93,32 @@
       </GateFormSection>
 
       <GateFormSection title="Prüfberichte" description="Dateien werden lokal gespeichert und mit dieser Chloridanalyse verknüpft" :icon="mdiFileDocumentOutline">
-        <MultiFileField v-model="reports" label="Prüfberichte" :enabled="editing && canUploadFiles && !uploadingReport"
+        <MultiFileField v-model="reports" label="Prüfberichte" :enabled="attachmentControlsEnabled"
           :on-upload-file="uploadReport" :on-delete-file="detachReport" />
+        <v-alert v-if="editing && !canUploadFiles" type="warning" variant="tonal">Die Untersuchung hat noch keine gültige ID. Bitte zuerst die Untersuchung anlegen oder erneut öffnen.</v-alert>
         <v-alert v-if="reportError" type="error" variant="tonal" class="mt-3">{{ reportError }}</v-alert>
         <v-alert type="info" variant="tonal" class="mt-3">
-          Prüfberichte benötigen eine Serververbindung und eine synchronisierte Untersuchungs-ID.
+          Prüfberichte werden lokal gespeichert, auch bei Serververbindung.
           Beim Hinzufügen oder Entfernen werden Verknüpfungen sofort gespeichert; „Abbrechen“ verwirft nur ungespeicherte Messwerte.
         </v-alert>
       </GateFormSection>
 
-      <GateFormSection title="Bilder" description="Fotos bei bestehender Serververbindung hinzufügen oder als Titelbild markieren" :icon="mdiImage">
+      <GateFormSection title="Bilder" description="Fotos lokal speichern oder als Titelbild markieren" :icon="mdiImage">
         <UntersuchungsImageCard :images="Array.isArray(currentUntersuchung.bilder) ? currentUntersuchung.bilder : []"
-          :enabled="editing && canUploadFiles" />
+          :enabled="attachmentControlsEnabled" />
       </GateFormSection>
       <SyncConflictNotice table="bauwerksdiagnostik_chloridanalyse"
         :record-id="currentUntersuchung.id" :version="currentUntersuchung" />
     </div>
 
     <div class="gate-chloridanalyse-page__footer">
-      <GateActionButton v-if="editing" intent="danger" :prepend-icon="mdiDelete" :disabled="saving || !canDeleteInvestigation"
-        @click="deleteDialog = true">Untersuchung löschen</GateActionButton>
+      <span v-if="editing" class="text-caption">Löschen ist bis zur Lösch-Synchronisierung deaktiviert.</span>
       <div class="gate-chloridanalyse-page__footer-actions">
-        <GateActionButton intent="quiet" :disabled="saving" @click="editing ? cancelEditing() : goBack()">
+        <GateActionButton intent="quiet" :disabled="saving || uploadingReport" @click="editing ? cancelEditing() : goBack()">
           {{ editing ? 'Abbrechen' : 'Zurück' }}
         </GateActionButton>
         <GateActionButton v-if="editing" intent="primary" :prepend-icon="mdiContentSaveAll"
-          :loading="saving" :disabled="saving" @click="saveChanges">Änderungen speichern</GateActionButton>
+          :loading="saving" :disabled="saving || uploadingReport" @click="saveChanges">Änderungen speichern</GateActionButton>
       </div>
     </div>
 
@@ -135,6 +132,7 @@
             <v-col cols="12" sm="6"><NumberField v-model="newProbe.entnahmetiefeBis" label="Entnahmetiefe bis" suffix="mm" min="0" variant="outlined" /></v-col>
           </v-row>
           <v-textarea v-model="newProbe.bemerkung" label="Bemerkung" variant="outlined" rows="2" auto-grow />
+          <MaterialsSelect v-model="newProbe.material" :enabled="!creatingProbe" :local-only="true" variant="outlined" />
           <v-alert v-if="newProbeError" type="error" variant="tonal">{{ newProbeError }}</v-alert>
         </v-card-text>
         <v-card-actions class="gate-chloridanalyse-page__dialog-actions">
@@ -145,29 +143,21 @@
       </v-card>
     </v-dialog>
 
-    <v-dialog v-model="deleteDialog" max-width="540">
-      <v-card class="gate-investigation-confirm">
-        <v-card-title>Chloridanalyse löschen?</v-card-title>
-        <v-card-text>Die Untersuchung wird gelöscht. Die Probe bleibt erhalten; dies kann nicht rückgängig gemacht werden.</v-card-text>
-        <v-card-actions>
-          <GateActionButton intent="quiet" @click="deleteDialog = false">Abbrechen</GateActionButton>
-          <GateActionButton intent="danger" :loading="deleting" :disabled="deleting" @click="deleteInvestigation">Löschen</GateActionButton>
-        </v-card-actions>
-      </v-card>
-    </v-dialog>
+
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { mdiArrowLeft, mdiPencil, mdiContentSaveAll, mdiTestTube, mdiFlaskOutline,
-  mdiFileDocumentOutline, mdiImage, mdiPlus, mdiDelete } from '@mdi/js';
+  mdiFileDocumentOutline, mdiImage, mdiPlus } from '@mdi/js';
 import { GateActionButton, GatePageHeader, GateStatusChip } from '@/components/common';
 import GateFormSection from '@/components/investigations/GateFormSection.vue';
 import InvestigationBasicsFields from '@/components/investigations/InvestigationBasicsFields.vue';
 import NumberField from '@/components/bwd/NumberField.vue';
+import MaterialsSelect from '@/components/bwd/MaterialsSelect.vue';
 import ChoiceSelect, { type ChoiceOption } from '@/components/bwd/ChoiceSelect.vue';
 import MultiFileField from '@/components/bwd/MultiFileField.vue';
 import UntersuchungsImageCard from '@/components/bwd/media/UntersuchungsImageCard.vue';
@@ -175,7 +165,6 @@ import SyncConflictNotice from '@/components/bwd/SyncConflictNotice.vue';
 import { useUntersuchungenStore } from '@/store/bwd/UntersuchungsverfahrenStore';
 import { apiConnector } from '@/utils/ApiConnector';
 import { localMode } from '@/repositories/localDomainRepository';
-import { isServerOnline } from '@/services/connectivity';
 import { getErrorMessage } from '@/utils/errors';
 import { chloridanalysePatch, chloridanalysePersistenceDifferences, toChloridanalyseDraft,
   validateChloridanalyseDraft } from '@/types/chloridanalyse';
@@ -210,32 +199,16 @@ const probeError = ref('');
 const probeDialog = ref(false);
 const creatingProbe = ref(false);
 const newProbeError = ref('');
-const newProbe = ref({ probenbezeichnung: '', bemerkung: '', entnahmetiefeVon: null as number | null, entnahmetiefeBis: null as number | null });
+const newProbe = ref({ probenbezeichnung: '', bemerkung: '', entnahmetiefeVon: null as number | null, entnahmetiefeBis: null as number | null, material: [] as number[] });
 const editing = ref(false);
 const saving = ref(false);
-const deleting = ref(false);
-const deleteDialog = ref(false);
 const uploadingReport = ref(false);
 const reports = ref<number[]>([]);
 const reportError = ref('');
 const error = ref('');
 const success = ref('');
-// In the authentication-enabled App, server writes mirror to SQLite and offline writes use
-// the local SeaORM repository with a sync outbox. Probe/Media have no offline sync contract.
-const serverAvailable = ref(!localMode());
-const canEditServerRelations = computed(() => !localMode() || serverAvailable.value);
-const unsyncedLocalRecord = computed(() => Number(currentUntersuchung.value?.id) < 0);
-const canUploadFiles = computed(() => canEditServerRelations.value && !unsyncedLocalRecord.value);
-const canDeleteInvestigation = computed(() => canEditServerRelations.value && !unsyncedLocalRecord.value);
-let statusPoll: ReturnType<typeof setInterval> | undefined;
-async function refreshConnection(): Promise<void> {
-  serverAvailable.value = !localMode() || await isServerOnline();
-}
-onMounted(() => {
-  void refreshConnection();
-  statusPoll = setInterval(() => void refreshConnection(), 15000);
-});
-onUnmounted(() => { if (statusPoll) clearInterval(statusPoll); });
+const canUploadFiles = computed(() => Number.isSafeInteger(Number(currentUntersuchung.value?.id)) && Number(currentUntersuchung.value?.id) !== 0);
+const attachmentControlsEnabled = computed(() => localMode() && editing.value && !saving.value && canUploadFiles.value && !uploadingReport.value);
 const analyseverfahrenOptions: ChoiceOption[] = [
   { value: 'titration', title: 'Potentiometrische Titration' },
   { value: 'photometrie', title: 'Photometrie' },
@@ -247,6 +220,10 @@ const grenzwertOptions = [
   { title: 'Nein', value: false },
 ];
 const selectedProbe = computed(() => probes.value.find(p => p.id === draft.value.probe) ?? null);
+const probeEdit = ref<Probe | null>(null);
+watch([selectedProbe, editing], ([probe]) => {
+  probeEdit.value = probe ? { ...probe, material: [...(probe.material ?? [])] } : null;
+}, { immediate: true });
 
 watch(() => currentUntersuchung.value, record => {
   if (!record?.id || editing.value) return;
@@ -290,6 +267,7 @@ function startEditing() {
   editing.value = true;
 }
 function cancelEditing() {
+  if (uploadingReport.value || saving.value) return;
   editing.value = false;
   draft.value = toChloridanalyseDraft(currentUntersuchung.value);
   reports.value = [...draft.value.pruefberichte];
@@ -298,7 +276,7 @@ function cancelEditing() {
 function goBack() {
   const bauwerkId = Number(route.params.bauwerkId);
   const stelleId = Number(currentUntersuchung.value.untersuchungsstelle);
-  if (Number.isSafeInteger(stelleId) && stelleId > 0 && Number.isSafeInteger(bauwerkId) && bauwerkId > 0) {
+  if (Number.isSafeInteger(stelleId) && stelleId !== 0 && Number.isSafeInteger(bauwerkId) && bauwerkId > 0) {
     void router.push({ name: 'UntersuchungsstelleDetail', params: { bauwerkId: String(bauwerkId), stelleId: String(stelleId) } });
   } else {
     void router.push({ name: 'BauwerkUebersicht', params: { bauwerkId: String(bauwerkId) } });
@@ -308,7 +286,7 @@ async function freshRecord(id: number): Promise<Record<string, unknown>> {
   return apiConnector.BWD.fetchUntersuchungDetailData(id, 'chloridanalyse', 'VorOrtUntersuchung') as Promise<Record<string, unknown>>;
 }
 async function saveChanges() {
-  if (!editing.value || saving.value) return;
+  if (!localMode() || !editing.value || saving.value) return;
   error.value = ''; success.value = '';
   const message = validateChloridanalyseDraft(draft.value);
   if (message) { error.value = message; return; }
@@ -318,14 +296,6 @@ async function saveChanges() {
   }
   const id = Number(currentUntersuchung.value.id);
   if (!Number.isSafeInteger(id) || id === 0) return;
-  // Bearbeiter M:N links are not covered by offline field-level synchronization.
-  const oldBearbeiter = toChloridanalyseDraft(currentUntersuchung.value).bearbeiter;
-  const changedBearbeiter = JSON.stringify([...draft.value.bearbeiter].sort()) !==
-    JSON.stringify([...oldBearbeiter].sort());
-  if (changedBearbeiter && localMode() && (id < 0 || !(await isServerOnline(true)))) {
-    error.value = 'Bearbeiter-Zuordnungen benötigen eine synchronisierte Chloridanalyse und eine Serververbindung.';
-    return;
-  }
   saving.value = true;
   try {
     // Vue refs contain reactive Proxies, which structuredClone() cannot serialize.
@@ -333,6 +303,15 @@ async function saveChanges() {
     const requested = toChloridanalyseDraft({ ...draft.value });
     requested.pruefstelle = requested.pruefstelle.trim();
     requested.pruefberichte = [...reports.value];
+    if (probeEdit.value && selectedProbe.value && probeEdit.value.id === selectedProbe.value.id &&
+        JSON.stringify(probeEdit.value) !== JSON.stringify(selectedProbe.value)) {
+      const p = probeEdit.value;
+      if (!p.probenbezeichnung.trim()) throw new Error('Probenbezeichnung darf nicht leer sein.');
+      const updated = await apiConnector.patchxResource('bwd', 'Probe', {
+        probenbezeichnung: p.probenbezeichnung.trim(), bemerkung: p.bemerkung, material: p.material,
+      }, Number(p.id), { resource: 'Chloridanalyse', id }) as Probe;
+      probes.value = probes.value.map(row => row.id === updated.id ? updated : row);
+    }
     await store.updateUntersuchung(id, 'chloridanalyse', chloridanalysePatch(requested));
     const persisted = await freshRecord(id);
     const differences = chloridanalysePersistenceDifferences(requested, persisted);
@@ -343,7 +322,7 @@ async function saveChanges() {
     store.currentUntersuchung = { ...persisted, type: 'chloridanalyse' } as typeof store.currentUntersuchung;
     draft.value = toChloridanalyseDraft(persisted);
     reports.value = [...draft.value.pruefberichte];
-    success.value = localMode() ? 'Chloridanalyse in SQLite gespeichert und überprüft.' : 'Chloridanalyse gespeichert und überprüft.';
+    success.value = 'Chloridanalyse lokal in SQLite gespeichert und überprüft.';
   } catch (cause) {
     success.value = '';
     error.value = getErrorMessage(cause, 'Die Änderungen konnten nicht gespeichert werden.');
@@ -351,13 +330,8 @@ async function saveChanges() {
 }
 
 async function createProbe() {
-  if (creatingProbe.value || !editing.value) return;
+  if (!localMode() || creatingProbe.value || !editing.value) return;
   newProbeError.value = '';
-  if (localMode() && !(await isServerOnline(true))) {
-    serverAvailable.value = false;
-    newProbeError.value = 'Eine neue Probe kann in dieser Version nur online angelegt werden.';
-    return;
-  }
   const name = newProbe.value.probenbezeichnung.trim();
   if (!name || name.length > 100) { newProbeError.value = 'Bitte eine gültige Probenbezeichnung eingeben (maximal 100 Zeichen).'; return; }
   const start = newProbe.value.entnahmetiefeVon;
@@ -382,24 +356,26 @@ async function createProbe() {
       entnahmetiefeBis: end,
       bauwerk_id: bauwerk,
       projekt_id: projekt,
-    });
-    if (!Number.isSafeInteger(Number(created.id)) || Number(created.id) <= 0) {
+      material: newProbe.value.material,
+    }, undefined, { resource: 'Chloridanalyse', id: Number(currentUntersuchung.value.id) });
+    if (!Number.isSafeInteger(Number(created.id)) || Number(created.id) === 0) {
       throw new Error('Die Probe wurde ohne gültige ID gespeichert.');
     }
-    probes.value = [...probes.value, created];
+    probes.value = [...probes.value.filter(row => row.id !== created.id), created];
     draft.value.probe = Number(created.id);
-    newProbe.value = { probenbezeichnung: '', bemerkung: '', entnahmetiefeVon: null, entnahmetiefeBis: null };
+    newProbe.value = { probenbezeichnung: '', bemerkung: '', entnahmetiefeVon: null, entnahmetiefeBis: null, material: [] };
     probeDialog.value = false;
     success.value = 'Probe angelegt. Die Verknüpfung wird mit „Speichern“ übernommen.';
-  } catch (cause) { newProbeError.value = getErrorMessage(cause, 'Probe konnte nicht angelegt werden.'); }
+  } catch (cause) {
+    newProbeError.value = getErrorMessage(cause, 'Probe konnte nicht angelegt werden.');
+  }
   finally { creatingProbe.value = false; }
 }
 
 async function persistReports(ids: number[]): Promise<void> {
   const id = Number(currentUntersuchung.value.id);
-  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Chloridanalyse muss zuerst angelegt werden.');
-  await apiConnector.patchxResource('bwd', 'Chloridanalyse', { pruefberichte: ids }, id);
-  const persisted = await freshRecord(id);
+  if (!Number.isSafeInteger(id) || id === 0) throw new Error('Chloridanalyse muss zuerst angelegt werden.');
+  const persisted = await apiConnector.saveInvestigationMediaLinks('chloridanalyse', id, { pruefberichte: ids });
   const savedIds = toChloridanalyseDraft(persisted).pruefberichte;
   if (JSON.stringify([...ids].sort((a, b) => a - b)) !== JSON.stringify([...savedIds].sort((a, b) => a - b))) {
     throw new Error('Die Prüfberichte konnten nicht aus der Datenbank bestätigt werden.');
@@ -409,11 +385,10 @@ async function persistReports(ids: number[]): Promise<void> {
   store.currentUntersuchung = { ...persisted, type: 'chloridanalyse' } as typeof store.currentUntersuchung;
 }
 async function uploadReport(file: { name: string; beschreibung: string; datei: File; type?: string }): Promise<boolean> {
-  if (!editing.value || uploadingReport.value || !canUploadFiles.value) return false;
+  if (!attachmentControlsEnabled.value) throw new Error('Dateien können nur im Bearbeitungsmodus einer gespeicherten Untersuchung hinzugefügt oder entfernt werden.');
   uploadingReport.value = true; reportError.value = '';
-  let uploadedId: number | null = null;
   try {
-    const created = await apiConnector.uploadMedia('bwd', {
+    const { investigation } = await apiConnector.saveInvestigationAttachment('chloridanalyse', Number(currentUntersuchung.value.id), 'pruefberichte', {
       name: file.name,
       beschreibung: file.beschreibung,
       datei: file.datei,
@@ -424,21 +399,19 @@ async function uploadReport(file: { name: string; beschreibung: string; datei: F
       bauwerk: Number(currentUntersuchung.value.bauwerk),
       projekt: Number(currentUntersuchung.value.projekt),
     });
-    uploadedId = Number(created.id);
-    if (!Number.isSafeInteger(uploadedId) || uploadedId <= 0) throw new Error('Datei wurde ohne gültige ID zurückgegeben.');
-    await persistReports([...new Set([...reports.value, uploadedId])]);
+    reports.value = [...toChloridanalyseDraft(investigation).pruefberichte];
+    draft.value.pruefberichte = [...reports.value];
+    store.currentUntersuchung = { ...investigation, type: 'chloridanalyse' } as typeof store.currentUntersuchung;
     success.value = 'Prüfbericht gespeichert und mit der Chloridanalyse verknüpft.';
     return true;
   } catch (cause) {
     reportError.value = getErrorMessage(cause, 'Prüfbericht konnte nicht gespeichert werden.');
-    // Never erase an uploaded file on an uncertain link failure: the user can recover its ID.
-    if (uploadedId) reportError.value += ` Die Datei hat die ID ${uploadedId}; bitte nicht erneut hochladen, bevor die Verknüpfung geprüft wurde.`;
-    return false;
+    throw new Error(reportError.value);
   } finally { uploadingReport.value = false; }
 }
 async function detachReport(file: { id: number }): Promise<boolean> {
-  if (!editing.value || uploadingReport.value || !canUploadFiles.value) return false;
-  reportError.value = '';
+  if (!attachmentControlsEnabled.value) throw new Error('Dateien können nur im Bearbeitungsmodus einer gespeicherten Untersuchung hinzugefügt oder entfernt werden.');
+  uploadingReport.value = true; reportError.value = '';
   try {
     // Unlink only; deleting the shared Media row could affect other investigations.
     await persistReports(reports.value.filter(id => id !== file.id));
@@ -447,18 +420,6 @@ async function detachReport(file: { id: number }): Promise<boolean> {
   } catch (cause) {
     reportError.value = getErrorMessage(cause, 'Prüfbericht konnte nicht entfernt werden.');
     return false;
-  }
-}
-async function deleteInvestigation() {
-  if (deleting.value || !canDeleteInvestigation.value) return;
-  deleting.value = true; error.value = '';
-  try {
-    await store.deleteUntersuchung(Number(currentUntersuchung.value.id), 'VorOrtUntersuchung', 'chloridanalyse');
-    deleteDialog.value = false;
-    goBack();
-  } catch (cause) {
-    error.value = getErrorMessage(cause, 'Chloridanalyse konnte nicht gelöscht werden.');
-    deleteDialog.value = false;
-  } finally { deleting.value = false; }
+  } finally { uploadingReport.value = false; }
 }
 </script>

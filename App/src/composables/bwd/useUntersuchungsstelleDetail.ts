@@ -30,7 +30,7 @@ export function useUntersuchungsstelleDetail(bauwerkId: Ref<number>, stelleId: R
     projekt.value = null;
     methods.value = [];
     error.value = '';
-    if (![bId, sId].every(id => Number.isSafeInteger(id) && id > 0)) {
+    if (!Number.isSafeInteger(bId) || bId <= 0 || !Number.isSafeInteger(sId) || sId === 0) {
       error.value = 'Ungültige Bauwerk- oder Untersuchungsstellen-ID.';
       return;
     }
@@ -65,7 +65,7 @@ export function useUntersuchungsstelleDetail(bauwerkId: Ref<number>, stelleId: R
     try {
       const result = await apiConnector.patchxResource('bwd', 'Untersuchungsstelle', changes, currentStelleId);
       // Keep the dialog stable during saving. A full reload would briefly unmount it.
-      // Both Django PATCH and the local SeaORM command return the saved record.
+      // The local SeaORM command returns the saved record.
       if (stelle.value?.id === currentStelleId) {
         stelle.value = { ...stelle.value, ...changes, ...(result as Partial<IUntersuchungsstelle>) };
       }

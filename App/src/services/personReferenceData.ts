@@ -10,7 +10,7 @@ import { listLocal, localMode, mirrorLocal } from '@/repositories/localDomainRep
 export interface PeopleReferenceResult {
   people: IPerson[];
   serverAvailable: boolean;
-  /** When set, do not allow editing server-only Bearbeiter associations. */
+  /** Reference availability and cache warnings. */
   warning: string;
 }
 
@@ -34,7 +34,7 @@ export async function loadPersonReferences(): Promise<PeopleReferenceResult> {
     return {
       people: cached, serverAvailable: false,
       warning: cached.length
-        ? 'Offline: Die gespeicherten Bearbeiter sind sichtbar. Änderungen an Zuordnungen erfordern eine Serververbindung.'
+        ? ''
         : 'Keine Bearbeiter offline verfügbar. Bitte bei Serververbindung die Personenliste aktualisieren.',
     };
   }

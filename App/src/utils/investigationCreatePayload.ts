@@ -13,8 +13,8 @@ export interface NewInvestigationContext {
 
 /** Shared form → API mapping. Server and local SeaORM commands accept the same IDs. */
 export function buildInvestigationCreatePayload(input: NewInvestigationContext): Record<string, unknown> {
-  if (![input.bauwerkId, input.projektId, input.stelleId]
-    .every(id => Number.isSafeInteger(id) && id > 0)) {
+  if (![input.bauwerkId, input.projektId].every(id => Number.isSafeInteger(id) && id > 0)
+    || !Number.isSafeInteger(input.stelleId) || input.stelleId === 0) {
     throw new Error('Bauwerk, Projekt und Untersuchungsstelle müssen ausgewählt sein.');
   }
   const method = getMethodMetadata(input.method);

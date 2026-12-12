@@ -1,6 +1,7 @@
 import { useQueries, useQueryClient } from '@tanstack/vue-query'
 import { computed, type Ref } from 'vue'
 import { apiConnector } from '@/utils/ApiConnector'
+import { localMode } from '@/repositories/localDomainRepository'
 
 /*
   The queries are passed as computed ref so they react to changing imageIds.
@@ -21,6 +22,7 @@ export function useUvImages(imageIds: Ref<(string | number)[]>) {
         queryKey: ['uvImage', imageId],
         queryFn: () => apiConnector.getMediaContentAsBlobURL(Number(imageId)),
         enabled: !!imageId,
+        networkMode: localMode() ? 'always' as const : 'online' as const,
         staleTime: 10 * 60 * 1000, // 10 minutes - images don't change often
         gcTime: 30 * 60 * 1000, // 30 minutes - keep in cache longer
         retry: 2, // Retry failed image loads
@@ -33,7 +35,7 @@ export function useUvImages(imageIds: Ref<(string | number)[]>) {
     const map = new Map<string | number, any>()
     imageQueries.value.forEach((query, index) => {
       const imageId = imageIds.value[index]
-      if (imageId && query.data) {
+      if (imageId && (query.data || query.error)) {
         map.set(imageId, {
           id: imageId,
           data: query.data,
@@ -84,6 +86,7 @@ export function useUvImages(imageIds: Ref<(string | number)[]>) {
     await queryClient.prefetchQuery({
       queryKey: ['uvImage', imageId],
       queryFn: () => apiConnector.getMediaContentAsBlobURL(Number(imageId)),
+      networkMode: localMode() ? 'always' : 'online',
       staleTime: 10 * 60 * 1000,
     })
   }

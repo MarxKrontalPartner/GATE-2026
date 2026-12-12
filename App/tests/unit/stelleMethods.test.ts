@@ -51,3 +51,11 @@ describe('Untersuchungsstelle detail data isolation', () => {
     expect(methodsForStelle(result, 3)).toEqual([]);
   });
 });
+
+it('keeps offline-created points isolated from unassigned methods', () => {
+  const methods = flattenStelleMethods({ VorOrtUntersuchung: { Kernbohrung: [
+    { id: -1, untersuchungsstelle: -1 }, { id: 2, untersuchungsstelle: null },
+    { id: 3, untersuchungsstelle: 1 },
+  ] } });
+  expect(methodsForStelle(methods, -1).map(method => method.id)).toEqual([-1]);
+});

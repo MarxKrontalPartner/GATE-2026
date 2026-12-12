@@ -12,7 +12,8 @@
           transition="fade-transition" position-absolute>
           <template #placeholder>
             <div class="d-flex fill-height align-center justify-center">
-              <v-progress-circular indeterminate color="primary"></v-progress-circular>
+              <v-alert v-if="getImage(image.id)?.error" type="error" variant="tonal">Bild konnte nicht geladen werden: {{ getErrorMessage(getImage(image.id)?.error, 'Datei nicht verfügbar') }}</v-alert>
+              <v-progress-circular v-else indeterminate color="primary"></v-progress-circular>
             </div>
           </template>
           <div class="image-title-container">
@@ -36,7 +37,7 @@
                   :append-icon="mdiStar" 
                   :title="currentUntersuchung?.titelBild === image.id ? 'Dies ist das Titelbild' : 'Dieses Bild als Titelbild setzen'" 
                   :color="currentUntersuchung?.titelBild === image.id ? 'primary' : undefined"
-                  :disabled="!props.enabled"
+                  :disabled="!props.enabled || mediaSaving"
                   @click="setTitelBild(image.id)">
                 </RoundIconButton>
               </v-row>
@@ -59,8 +60,9 @@
         <span>Keine Bilder vorhanden</span>
       </div>
       </div>
+      <v-alert v-if="mediaError" type="error" variant="tonal" class="ma-2">{{ mediaError }}</v-alert>
       <v-card-actions class="image-card-actions gate-image-card-actions">
-        <v-btn class="gate-image-card-action" color="secondary" variant="tonal" :append-icon="mdiImage" :disabled="!props.enabled || imageData.length === 0"
+        <v-btn class="gate-image-card-action" color="secondary" variant="tonal" :append-icon="mdiImage" :disabled="!props.enabled || mediaSaving || imageData.length === 0"
           @click="showEditDialog = true">
           BEARBEITEN
         </v-btn>
@@ -72,10 +74,15 @@
           @saveChanges="saveChanges" 
         />
         <v-spacer></v-spacer>
-        <v-btn class="gate-image-card-action" color="primary" variant="tonal" :append-icon="mdiImage" :disabled="!props.enabled" @click="showUploadDialog = true">
+        <v-btn class="gate-image-card-action" color="primary" variant="tonal" :append-icon="mdiImage" :disabled="!props.enabled || mediaSaving" @click="showUploadDialog = true">
           HINZUFÜGEN
         </v-btn>
-        <AddImageDialog v-model="showUploadDialog" @uploadImage="uploadImage" />
+        <AddImageDialog
+          :key="attachmentOwnerKey"
+          v-model="showUploadDialog"
+          :allow-camera="isTargetForm(currentUntersuchung?.type)"
+          :on-upload-image="uploadImage"
+        />
       </v-card-actions>
     </v-card>
   </div>
@@ -127,6 +134,22 @@ interface Image {
 }
 
 const imageData = ref<Image[]>([]);
+const mediaSaving = ref(false);
+const mediaError = ref('');
+function isTargetForm(type: string | null | undefined): boolean {
+  return ['kernbohrung', 'chloridanalyse'].includes(String(type ?? '').toLowerCase());
+}
+// Do not let a photo taken for one investigation be saved to a different one.
+const attachmentOwnerKey = computed(() => `${currentUntersuchung.value?.type ?? ''}:${currentUntersuchung.value?.id ?? ''}`);
+watch(attachmentOwnerKey, () => { showUploadDialog.value = false; }, { flush: 'sync' });
+watch(() => props.enabled, enabled => { if (!enabled) showUploadDialog.value = false; }, { flush: 'sync' });
+function applySavedMedia(id: number, type: string, saved: any) {
+  if (Number(currentUntersuchung.value.id) !== id || currentUntersuchung.value.type !== type) return;
+  // Do not replace a measurement draft or save unrelated fields as a side effect of a file action.
+  currentUntersuchung.value.bilder = [...(saved.bilder ?? [])];
+  currentUntersuchung.value.titelBild = saved.titelBild ?? null;
+}
+
 
 // Blob URLs of the image contents (cached in memory by vue-query)
 const imageIds = computed(() => imageData.value.map((image) => image.id));
@@ -213,6 +236,22 @@ async function uploadImage(img: any) {
             "local_id": nextLocalId,
 
         }
+  if (isTargetForm(currentUntersuchung.value.type)) {
+    if (!props.enabled || mediaSaving.value) return false;
+    const id = Number(currentUntersuchung.value.id), type = currentUntersuchung.value.type;
+    mediaSaving.value = true; mediaError.value = '';
+    try {
+      const {media, investigation} = await apiConnector.saveInvestigationAttachment(type, id, 'bilder', data);
+      applySavedMedia(id, type, investigation);
+      emit('uploadImage', media);
+      return true;
+    } catch (error) {
+      mediaError.value = getErrorMessage(error, 'Bild konnte nicht gespeichert werden.');
+      feedbackStore.addError(mediaError.value);
+      // Let the dialog display the actual error, including any committed media ID.
+      throw new Error(mediaError.value);
+    } finally { mediaSaving.value = false; }
+  }
   const resp = await apiConnector.uploadMedia("bwd", data);
   if (resp) {
     if (!currentUntersuchung.value.bilder) {
@@ -233,6 +272,23 @@ async function uploadImage(img: any) {
 }
 
 async function removeImage(id: number) {
+  if (isTargetForm(currentUntersuchung.value.type)) {
+    if (!props.enabled || mediaSaving.value) return;
+    const parentId = Number(currentUntersuchung.value.id), type = currentUntersuchung.value.type;
+    mediaSaving.value = true; mediaError.value = '';
+    try {
+      const bilder = (currentUntersuchung.value.bilder ?? []).filter((img: number) => img !== id);
+      const patch = { bilder, ...(currentUntersuchung.value.titelBild === id ? { titelBild: null } : {}) };
+      const saved = await apiConnector.saveInvestigationMediaLinks(type, parentId, patch);
+      applySavedMedia(parentId, type, saved);
+      // Unlink only: the media may be referenced elsewhere; no destructive file deletion.
+      emit('removeImage', id);
+    } catch (error) {
+      mediaError.value = getErrorMessage(error, 'Bild konnte nicht entfernt werden.');
+      feedbackStore.addError(mediaError.value);
+    } finally { mediaSaving.value = false; }
+    return;
+  }
   // Remove the image with the given id from imageData
   currentUntersuchung.value.bilder = currentUntersuchung.value.bilder.filter((img: number) => img !== id);
   // The deleted media can no longer be the Titelbild (otherwise the next save sends a stale id)
@@ -247,15 +303,18 @@ async function removeImage(id: number) {
 }
 
 async function saveChanges(images: Image[]) {
+  if (!props.enabled || mediaSaving.value) return false;
+  mediaSaving.value = true; mediaError.value = '';
   // Save the changes to the images, including updating local_id for ordering
   try {
     for (const image of images) {
       // Update each image with its new data (name, beschreibung, local_id)
-      await apiConnector.patchxResource("bwd", "Media", {
-        name: image.name,
-        beschreibung: image.beschreibung,
-        local_id: image.local_id
-      }, image.id);
+      const data = { name: image.name, beschreibung: image.beschreibung, local_id: image.local_id };
+      if (isTargetForm(currentUntersuchung.value.type)) {
+        await apiConnector.saveInvestigationImageDetails(currentUntersuchung.value.type, Number(currentUntersuchung.value.id), image.id, data);
+      } else {
+        await apiConnector.patchxResource("bwd", "Media", data, image.id);
+      }
     }
     
     // Refresh the images to show the updated data
@@ -264,9 +323,10 @@ async function saveChanges(images: Image[]) {
     return Promise.resolve(true);
   } catch (error) {
     console.error('Error saving image changes:', error);
-    feedbackStore.addError(getErrorMessage(error, 'Bilder konnten nicht gespeichert werden'));
+    mediaError.value = getErrorMessage(error, 'Bilder konnten nicht gespeichert werden');
+    feedbackStore.addError(mediaError.value);
     return Promise.resolve(false);
-  }
+  } finally { mediaSaving.value = false; }
 }
 
 const isDownloading = ref(false);
@@ -288,6 +348,20 @@ async function downloadOriginal(image: Image, index: number) {
 }
 
 async function setTitelBild(id: number) {
+  if (isTargetForm(currentUntersuchung.value.type)) {
+    if (!props.enabled || mediaSaving.value) return;
+    const parentId = Number(currentUntersuchung.value.id), type = currentUntersuchung.value.type;
+    mediaSaving.value = true; mediaError.value = '';
+    try {
+      const saved = await apiConnector.saveInvestigationMediaLinks(type, parentId, { titelBild: id });
+      applySavedMedia(parentId, type, saved);
+      await fetchImages();
+    } catch (error) {
+      mediaError.value = getErrorMessage(error, 'Titelbild konnte nicht gespeichert werden.');
+      feedbackStore.addError(mediaError.value);
+    } finally { mediaSaving.value = false; }
+    return;
+  }
   currentUntersuchung.value.titelBild = id;
   try {
     await untersuchungenStore.saveCurrentUntersuchung();

@@ -13,7 +13,7 @@
         <v-icon :icon="mdiClipboardTextOutline" color="primary" size="32" />
         <span>Neue Untersuchung</span>
       </v-card-title>
-      <v-card-subtitle>Für Untersuchungsstelle „{{ untersuchungsstelle.name }}“ · lokal speichern</v-card-subtitle>
+      <v-card-subtitle>Für Untersuchungsstelle „{{ untersuchungsstelle.name }}“ · Diagnosedaten erfassen</v-card-subtitle>
       <v-card-text>
         <v-form ref="formRef" @submit.prevent="createUntersuchung">
           <div class="gate-investigation-create__context">
@@ -50,14 +50,15 @@
           </v-row>
           <v-alert type="info" variant="tonal" class="mb-4">
             Nach dem Anlegen können Sie die Messwerte und verfahrensspezifischen Angaben ergänzen.
-            Die Daten werden auf diesem Gerät gespeichert.
+            <template v-if="isLocalFirstDiagnostic(method)">Diese Untersuchung wird immer lokal gespeichert. Die Übertragung erfolgt nur über die Synchronisierung.</template>
+            <template v-else>Für dieses Verfahren gilt die bisherige Speicherlogik.</template>
           </v-alert>
           <v-alert v-if="error" type="error" variant="tonal" class="mb-3">{{ error }}</v-alert>
         </v-form>
       </v-card-text>
       <v-card-actions class="gate-investigation-create__actions">
         <GateActionButton intent="quiet" :disabled="creating" @click="closeDialog">Abbrechen</GateActionButton>
-        <GateActionButton intent="primary" :loading="creating" :disabled="creating || !art || !method"
+        <GateActionButton intent="primary" :loading="creating" :disabled="creating || serverAlreadySaved || !art || !method"
           :prepend-icon="mdiPlus" @click="createUntersuchung">Untersuchung anlegen</GateActionButton>
       </v-card-actions>
     </v-card>
@@ -71,7 +72,8 @@ import { mdiPlus, mdiClipboardTextOutline, mdiMapMarkerOutline } from '@mdi/js';
 import { GateActionButton } from '@/components/common';
 import { useUntersuchungenStore } from '@/store/bwd/UntersuchungsverfahrenStore';
 import { getAllKnownMethods, getMethodDisplayName, type UntersuchungsverfahrenArt } from '@/utils/UntersuchungsverfahrenRegistry';
-import { getErrorMessage } from '@/utils/errors';
+import { ServerSavedLocalMirrorError, getErrorMessage } from '@/utils/errors';
+import { isLocalFirstDiagnostic } from '@/utils/diagnosticSavingPolicy';
 import { buildInvestigationCreatePayload } from '@/utils/investigationCreatePayload';
 
 interface UntersuchungsstelleInfo { id: number; name: string; projekt: number | null }
@@ -94,6 +96,7 @@ const store = useUntersuchungenStore();
 const showDialog = ref(false);
 const creating = ref(false);
 const error = ref('');
+const serverAlreadySaved = ref(false);
 const art = ref<UntersuchungsverfahrenArt | ''>('');
 const method = ref('');
 const datum = ref('');
@@ -122,11 +125,12 @@ function openDialog() {
   zeit.value = '';
   bemerkung.value = '';
   error.value = '';
+  serverAlreadySaved.value = false;
   showDialog.value = true;
 }
 function closeDialog() { if (!creating.value) showDialog.value = false; }
 async function createUntersuchung() {
-  if (creating.value) return;
+  if (creating.value || serverAlreadySaved.value) return;
   error.value = '';
   const validation = await formRef.value?.validate();
   if (!validation?.valid || !art.value || !method.value) return;
@@ -150,6 +154,7 @@ async function createUntersuchung() {
     showDialog.value = false;
     emit('created', { id: Number(created.id) }, selectedArt, selectedMethod);
   } catch (cause) {
+    if (cause instanceof ServerSavedLocalMirrorError) serverAlreadySaved.value = true;
     error.value = getErrorMessage(cause, 'Untersuchung konnte nicht angelegt werden.');
   } finally {
     creating.value = false;
