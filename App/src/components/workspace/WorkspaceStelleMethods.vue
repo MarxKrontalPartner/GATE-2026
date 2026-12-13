@@ -25,6 +25,7 @@
             <GateStatusChip :status="method.abgeschlossen ? 'completed' : 'in-progress'" />
           </div>
           <h3>{{ getMethodDisplayName(method.type) }}</h3>
+            <v-chip v-if="conflictCount(method.type, method.id) > 0" color="error" variant="tonal" size="small" class="ml-2">{{ conflictCount(method.type, method.id) }} Konflikt(e)</v-chip>
           <p class="gate-workspace-muted">{{ method.category === 'Laboruntersuchung' ? 'Laboruntersuchung' : 'Vor-Ort-Untersuchung' }} · ID {{ method.id }}</p>
           <p class="gate-workspace-muted">Datum: {{ formatDate(method.datum) }}</p>
           <GateActionButton block intent="secondary" :append-icon="mdiArrowRight"
@@ -35,6 +36,9 @@
   </section>
 </template>
 <script setup lang="ts">
+import { useConflictIndicators } from '@/composables/bwd/useConflictIndicators';
+const { conflictCount } = useConflictIndicators();
+
 import { mdiArrowRight, mdiClipboardTextOutline } from '@mdi/js';
 import { computed } from 'vue';
 import CreateUntersuchungButton from '@/components/bwd/CreateUntersuchungButton.vue';

@@ -91,6 +91,7 @@
             </v-img>
           <v-card-title class="card-text" >
             {{ untersuchung.name || getMethodDisplayName(untersuchung.type) }}
+            <v-chip v-if="conflictCount(untersuchung.type, untersuchung.id) > 0" color="error" variant="tonal" size="small" class="ml-2">{{ conflictCount(untersuchung.type, untersuchung.id) }} Konflikt(e)</v-chip>
             
           </v-card-title>
           <v-card-subtitle class="mb-3 card-text">
@@ -175,6 +176,9 @@
 </template>
 
 <script setup lang="ts">
+import { useConflictIndicators } from '@/composables/bwd/useConflictIndicators';
+const { conflictCount } = useConflictIndicators();
+
 import { ref, toRef, computed, onMounted, onActivated } from 'vue'
 import { useRoute } from 'vue-router'
 import { useUvList } from '@/composables/bwd/useUvList'
