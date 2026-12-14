@@ -26,7 +26,9 @@ class UntersuchungsstelleByBauwerkView(views.APIView):
     def get_queryset(self):
         bauwerk_id = self.request.query_params.get("bauwerk_id")
         bauwerk = get_object_or_404(Bauwerk, id=bauwerk_id)
-        return Untersuchungsstelle.objects.filter(bauwerk=bauwerk).distinct()
+        return Untersuchungsstelle.objects.filter(
+            bauwerk=bauwerk, is_deleted=False
+        ).distinct()
 
     def get(self, request, *args, **kwargs):
         queryset = self.get_queryset()

@@ -33,9 +33,11 @@ const DIAGNOSTIK_SUBPATH = 'bwd';
  * - Desktop app, server reachable: writes go to the Django server; every record
  *   the server returns after a create/update is also saved into the app database.
  * - Desktop app, server not reachable: reads come from the app database;
- *   only existing Rückprallhammer records can be changed (local save + one row
- *   per changed field in client_sync_changes, sent when the user clicks
- *   "Synchronisieren").
+ *   Untersuchungsstellen, investigations and their photos/files can be created,
+ *   changed and deleted locally (changes: one row per field in
+ *   client_sync_changes). All of it is sent when the user clicks "Synchronisieren".
+ * - Records created offline have a temporary negative id until then. They, and
+ *   new records that belong to them, stay local also while the server is reachable.
  */
 
 /** Requests in this file: a network error marks the server as unreachable. */
@@ -53,13 +55,30 @@ async function readLocal(): Promise<boolean> {
   return localMode();
 }
 
+/** Fields of a record that refer to one other synchronized record. */
+const REFERENCE_FIELDS = ['untersuchungsstelle', 'titelBild', 'pruefbericht'];
+/** Fields of a record that list its photos and files. */
+const MEDIA_LIST_FIELDS = ['bilder', 'messprotokolle', 'pruefberichte', 'media'];
+
+/** Temporary id of a record created offline that is not on the server yet. */
+const isTemporaryId = (id: unknown): boolean => Number(id) < 0;
+
 /**
- * True when a write has to go to the app database (offline Rückprallhammer update,
- * recorded in client_sync_changes and sent when the user clicks "Synchronisieren").
- * Offline writes of anything else throw.
+ * True when a write has to go to the app database; it is sent when the user
+ * clicks "Synchronisieren". `target` is the id of the record, or the data of a
+ * new one. Offline writes of resources without synchronization throw.
  */
-async function writeLocal(resource: string, operation: 'create' | 'update' | 'delete'): Promise<boolean> {
+async function writeLocal(
+  resource: string, operation: 'create' | 'update' | 'delete', target: unknown,
+): Promise<boolean> {
   if (!localMode()) return false;
+  if (isOfflineEditable(resource)) {
+    const data = (target ?? {}) as Record<string, unknown>;
+    const temporary = operation === 'create'
+      ? isTemporaryId(data.untersuchungsstelle) || isTemporaryId(data.model_pk)
+      : isTemporaryId(target);
+    if (temporary) return true;
+  }
   if (await isServerOnline()) return false;
   // Offline: existing records can be changed, new records created (status "new",
   // temporary negative id) and records deleted (soft delete, is_deleted = true).
@@ -77,12 +96,13 @@ async function writeLocal(resource: string, operation: 'create' | 'update' | 'de
  */
 async function refreshFromServer(utype: string, id: number): Promise<void> {
   const type = getMethodApiName(utype);
-  if (!localMode() || !isOfflineEditable(type) || !(id > 0)) return;
+  if (!localMode() || !isOfflineEditable(type) || type === 'Media' || !(id > 0)) return;
   try {
     if (!(await isServerOnline())) return;
     if (await hasUnsynced(type, id)) return;
-    const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/`);
-    url.searchParams.append('Untersuchung', type);
+    const isStelle = type === 'Untersuchungsstelle';
+    const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/${isStelle ? type : 'Untersuchungsverfahren'}/${id}/`);
+    if (!isStelle) url.searchParams.append('Untersuchung', type);
     const response = await fetch(url.toString(), { headers: await apiConnector.makeHeaders() });
     if (response.ok) await mirrorLocal(type, [await response.json()], false);
   } catch (e) {
@@ -91,7 +111,8 @@ async function refreshFromServer(utype: string, id: number): Promise<void> {
 }
 
 /**
- * Online save of a record that still has unsynced offline work: the form is
+ * Online save of a record that still has unsynced offline work (or now refers to
+ * a record that is not on the server yet): the form is
  * saved locally (each changed field gets its base value) and then sent at once
  * through PATCH <type>/sync/, so it gets the per-field conflict check instead of
  * overwriting the server. Returns null when the normal online save applies.
@@ -100,7 +121,8 @@ async function refreshFromServer(utype: string, id: number): Promise<void> {
 async function saveThroughSync(utype: string, id: number, data: object): Promise<any | null> {
   const type = getMethodApiName(utype);
   if (!localMode() || !isOfflineEditable(type)) return null;
-  if (!(await hasUnsynced(type, id))) return null;
+  const refersToUnsent = REFERENCE_FIELDS.some((field) => isTemporaryId((data as Record<string, unknown>)[field]));
+  if (!refersToUnsent && !(await hasUnsynced(type, id))) return null;
   await updateLocal(type, id, data);
   const result = await syncRecord(type, id);
   if (result.conflicts) {
@@ -112,15 +134,34 @@ async function saveThroughSync(utype: string, id: number, data: object): Promise
   return getLocal(type, id);
 }
 
+/** The payload without photos/files that are not uploaded yet; the server does not know them. */
+function withoutUnsentMedia<T extends object>(data: T): T {
+  const payload = { ...data } as Record<string, unknown>;
+  for (const field of MEDIA_LIST_FIELDS) {
+    const ids = payload[field];
+    if (Array.isArray(ids)) payload[field] = ids.filter((id) => !isTemporaryId(id));
+  }
+  return payload as T;
+}
+
+/**
+ * `mirror` for an updated investigation. Returns the local copy when the record
+ * has photos/files that are not uploaded yet, so they stay visible in the form.
+ */
+async function mirrorUpdate<T>(type: string, sent: object, record: T): Promise<T> {
+  await mirror(type, record);
+  const hasUnsent = MEDIA_LIST_FIELDS.some((field) => {
+    const ids = (sent as Record<string, unknown>)[field];
+    return Array.isArray(ids) && ids.some(isTemporaryId);
+  });
+  return localMode() && hasUnsent ? getLocal<T>(type, (record as { id: number }).id) : record;
+}
+
 /** Saves a record returned by an online save into the app database (desktop app only). */
 async function mirror<T>(resource: string, record: T): Promise<T> {
   if (localMode() && record && typeof record === 'object' && 'id' in (record as object)) {
     const row = record as Record<string, unknown>;
-    // Media rows keep their file; only their details are updated.
-    const saved = resource.trim().toLowerCase() === 'media'
-      ? updateLocal('Media', Number(row.id), row)
-      : mirrorLocal(resource, [row], true);
-    await saved.catch((e) => console.warn(`Lokale Kopie von ${resource} nicht gespeichert`, e));
+    await mirrorLocal(resource, [row], true).catch((e) => console.warn(`Lokale Kopie von ${resource} nicht gespeichert`, e));
   }
   return record;
 }
@@ -157,6 +198,10 @@ async function withRequiredRelations(utype: string, id: number | string, data: o
   for (const field of missing) completed[field] = current[field];
   return completed;
 }
+
+/** Field of an Untersuchungsstelle that lists its files; other structures have none. */
+const structureLinkField = (structureType: unknown): string | null =>
+  String(structureType).toLowerCase() === 'untersuchungsstelle' ? 'media' : null;
 
 /** Removes a record deleted on the server from the app database (desktop app only). */
 async function mirrorDelete(resource: string, id: number): Promise<void> {
@@ -370,7 +415,10 @@ class ApiConnector {
     resource: string,
     id: number | string,
   ): Promise<T> {
-    if (await readLocal()) return getLocal<T>(resource, id);
+    if (await readLocal()) {
+      if (resource === 'Untersuchungsstelle') await refreshFromServer(resource, Number(id));
+      return getLocal<T>(resource, id);
+    }
     const queryParams: IMapping = {};
 
     const response = await fetch(
@@ -485,7 +533,7 @@ class ApiConnector {
   }
 
   async postResource(resource: string, data: object): Promise<object> {
-    if (await writeLocal(resource, 'create')) return createLocal(resource, data);
+    if (await writeLocal(resource, 'create', data)) return createLocal(resource, data);
     const response = await fetch(
       `${API_BASE_URL}/${ASSETVERWALTUNG_SUBPATH}/${resource.toLowerCase()}/`,
       {
@@ -506,7 +554,7 @@ class ApiConnector {
     data: object,
     headers: any | undefined = undefined,
   ): Promise<any> {
-    if (await writeLocal(resource, 'create')) return createLocal(resource, data);
+    if (await writeLocal(resource, 'create', data)) return createLocal(resource, data);
     if (headers === undefined) {
       headers = { 'Content-Type': 'application/json' };
     }
@@ -528,7 +576,7 @@ class ApiConnector {
     data: object,
     id: number,
   ): Promise<Response> {
-    if (await writeLocal(resource, 'update')) return (await updateLocal(resource, id, data)) as unknown as Response;
+    if (await writeLocal(resource, 'update', id)) return (await updateLocal(resource, id, data)) as unknown as Response;
     const response = await fetch(
       `${API_BASE_URL}/${ASSETVERWALTUNG_SUBPATH}/${resource.toLowerCase()}/${id}/`,
       {
@@ -550,7 +598,9 @@ class ApiConnector {
     data: object,
     id: number,
   ): Promise<object> {
-    if (await writeLocal(resource, 'update')) return updateLocal(resource, id, data);
+    if (await writeLocal(resource, 'update', id)) return updateLocal(resource, id, data);
+    const viaSync = await saveThroughSync(resource, id, data);
+    if (viaSync) return viaSync;
     const response = await fetch(
       `${API_BASE_URL}/${subpath}/${resource}/${id}/`,
       {
@@ -571,7 +621,7 @@ class ApiConnector {
     resource: string,
     id: number,
   ): Promise<void> {
-    if (await writeLocal(resource, 'delete')) return softDeleteLocal(resource, id);
+    if (await writeLocal(resource, 'delete', id)) return softDeleteLocal(resource, id);
     const response = await fetch(
       `${API_BASE_URL}/${subpath}/${resource}/${id}/`,
       {
@@ -588,7 +638,7 @@ class ApiConnector {
     await mirrorDelete(resource, id);
   }
   async deleteResource(resource: string, id: number): Promise<void> {
-    if (await writeLocal(resource, 'delete')) return softDeleteLocal(resource, id);
+    if (await writeLocal(resource, 'delete', id)) return softDeleteLocal(resource, id);
     const response = await fetch(
       `${API_BASE_URL}/${ASSETVERWALTUNG_SUBPATH}/${resource.toLowerCase()}/${id}/`,
       {
@@ -629,7 +679,7 @@ class ApiConnector {
   }
 
   async uploadMedia(subpath: string, data: any): Promise<any> {
-    if (await writeLocal('Media', 'create')) {
+    if (await writeLocal('Media', 'create', data)) {
       if (!(data.datei instanceof Blob)) throw new Error('Please choose a file to save locally');
       return saveLocalMedia(data, data.datei);
     }
@@ -647,6 +697,8 @@ class ApiConnector {
     if (data.type) formData.append('type', data.type);
     if (data.media_type) formData.append('media_type', data.media_type);
     if (data.bauwerk) formData.append('bauwerk', String(data.bauwerk));
+    // Field of the record the file is added to; the server links it with the upload.
+    if (data.link_field) formData.append('link_field', data.link_field);
 
     const response = await fetch(`${API_BASE_URL}/${subpath}/Media/`, {
       method: 'POST',
@@ -664,7 +716,7 @@ class ApiConnector {
   }
 
   async deleteMedia(id: number): Promise<boolean> {
-    if (await writeLocal('Media', 'delete')) { await deleteLocal('Media', id); return true; }
+    if (await writeLocal('Media', 'delete', id)) { await softDeleteLocal('Media', id); return true; }
     const response = await fetch(`${API_BASE_URL}/bwd/Media/${id}/`, {
       method: 'DELETE',
       headers: await this.makeHeaders(),
@@ -723,7 +775,9 @@ class ApiConnector {
     mediaId: number,
     data: any,
   ): Promise<any> {
-    if (await writeLocal('Media', 'update')) return updateLocal('Media', mediaId, data);
+    if (await writeLocal('Media', 'update', mediaId)) return updateLocal('Media', mediaId, data);
+    const viaSync = await saveThroughSync('Media', mediaId, data);
+    if (viaSync) return viaSync;
     const response = await fetch(`${API_BASE_URL}/${app}/Media/${mediaId}/`, {
       method: this.PATCH,
       body: JSON.stringify(data),
@@ -743,10 +797,10 @@ class ApiConnector {
    * Upload media with structure information
    */
   async uploadMediaWithStructureInfo(data: any): Promise<any> {
-    if (await writeLocal('Media', 'create')) return saveLocalMedia({
+    if (await writeLocal('Media', 'create', { model_pk: Number(data.structure_id) })) return saveLocalMedia({
       name: data.name ?? (data.file as File)?.name ?? '',
       beschreibung: '', model_name: data.structure_type, model_pk: Number(data.structure_id),
-      bauwerk: Number(data.bauwerk), media_type: data.media_type,
+      bauwerk: Number(data.bauwerk), media_type: data.media_type, link_field: structureLinkField(data.structure_type),
     }, data.file);
     const formData = new FormData();
     if (data.name) {
@@ -777,9 +831,12 @@ class ApiConnector {
    * Upload multiple media files with structure information (batch upload)
    */
   async batchUploadMedia(data: any): Promise<any> {
-    if (await writeLocal('Media', 'create')) return Promise.all((data.files ?? []).map((file: File) =>
-      saveLocalMedia({ name: data.name ?? file.name, model_name: data.structure_type,
-        model_pk: Number(data.structure_id), bauwerk: Number(data.bauwerk), media_type: data.media_type }, file)));
+    if (await writeLocal('Media', 'create', { model_pk: Number(data.structure_id) })) {
+      return Promise.all((data.files ?? []).map((file: File) => saveLocalMedia({
+        name: data.name ?? file.name, model_name: data.structure_type, model_pk: Number(data.structure_id),
+        bauwerk: Number(data.bauwerk), media_type: data.media_type, link_field: structureLinkField(data.structure_type),
+      }, file)));
+    }
     const formData = new FormData();
     formData.append('structure_type', data.structure_type);
     formData.append('structure_id', data.structure_id.toString());
@@ -859,14 +916,14 @@ class ApiConnector {
     id: number,
     data: any,
   ): Promise<any> {
-    if (await writeLocal(getMethodApiName(utype), 'update')) return updateLocal(utype, id, data);
+    if (await writeLocal(getMethodApiName(utype), 'update', id)) return updateLocal(utype, id, data);
     const viaSync = await saveThroughSync(utype, id, data);
     if (viaSync) return viaSync;
     const response = await fetch(
       `${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/?Untersuchung=${utype}`,
       {
         method: this.PATCH,
-        body: JSON.stringify(await withRequiredRelations(utype, id, data)),
+        body: JSON.stringify(await withRequiredRelations(utype, id, withoutUnsentMedia(data))),
         headers: await this.makeHeaders({ 'Content-Type': 'application/json' }),
       },
     );
@@ -877,7 +934,7 @@ class ApiConnector {
         `request failed with status ${response.status}, reason: ${response.statusText}`,
       );
     }
-    return mirror(getMethodApiName(utype), await response.json());
+    return mirrorUpdate(getMethodApiName(utype), data, await response.json());
   }
 
   /**
@@ -906,7 +963,7 @@ class ApiConnector {
    * POST (create) a new Untersuchungsverfahren of given type.
    */
   async postUntersuchungsverfahren<T>(utype: string, data: object): Promise<T> {
-    if (await writeLocal(getMethodApiName(utype), 'create')) return createLocal<T>(utype, data);
+    if (await writeLocal(getMethodApiName(utype), 'create', data)) return createLocal<T>(utype, data);
     const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/`);
     url.searchParams.append('Untersuchung', utype);
     const response = await fetch(url.toString(), {
@@ -928,7 +985,7 @@ class ApiConnector {
     id: number | string,
     data: object,
   ): Promise<T> {
-    if (await writeLocal(getMethodApiName(utype), 'update')) return updateLocal<T>(utype, Number(id), data);
+    if (await writeLocal(getMethodApiName(utype), 'update', Number(id))) return updateLocal<T>(utype, Number(id), data);
     const viaSync = await saveThroughSync(utype, Number(id), data);
     if (viaSync) return viaSync as T;
     const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/`);
@@ -936,12 +993,12 @@ class ApiConnector {
     const response = await fetch(url.toString(), {
       method: this.PATCH,
       headers: await this.makeHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(await withRequiredRelations(utype, id, data)),
+      body: JSON.stringify(await withRequiredRelations(utype, id, withoutUnsentMedia(data))),
     });
     if (!response.ok) {
       throw await this.createHttpError(response);
     }
-    return mirror(getMethodApiName(utype), await response.json());
+    return mirrorUpdate(getMethodApiName(utype), data, await response.json());
   }
 
   /**
@@ -951,7 +1008,7 @@ class ApiConnector {
     utype: string,
     id: number | string,
   ): Promise<void> {
-    if (await writeLocal(getMethodApiName(utype), 'delete')) return softDeleteLocal(getMethodApiName(utype), Number(id));
+    if (await writeLocal(getMethodApiName(utype), 'delete', Number(id))) return softDeleteLocal(getMethodApiName(utype), Number(id));
     const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/`);
     url.searchParams.append('Untersuchung', utype);
     const response = await fetch(url.toString(), {
@@ -973,6 +1030,7 @@ class ApiConnector {
     id: number | string,
   ): Promise<void> {
     const type = getMethodApiName(utype);
+    if (localMode() && isTemporaryId(Number(id))) return softDeleteLocal(type, Number(id));
     if (localMode() && !(await isServerOnline())) throw new OfflineWriteError(type, 'delete');
     const url = new URL(`${API_BASE_URL}/${DIAGNOSTIK_SUBPATH}/Untersuchungsverfahren/${id}/permanent/`);
     url.searchParams.append('Untersuchung', type);
@@ -1138,7 +1196,7 @@ class ApiConnector {
       id: number,
       untersuchung: string,
     ): Promise<void> {
-      if (await writeLocal(getMethodApiName(untersuchung), 'delete')) return softDeleteLocal(getMethodApiName(untersuchung), id);
+      if (await writeLocal(getMethodApiName(untersuchung), 'delete', id)) return softDeleteLocal(getMethodApiName(untersuchung), id);
       const url = new URL(
         `api/bwd/Untersuchungsverfahren/${id}/`,
         API_BASE_URL,
@@ -1225,7 +1283,7 @@ class ApiConnector {
     },
 
     async createUntersuchung(untersuchung: string, data: any): Promise<any> {
-      if (await writeLocal(getMethodApiName(untersuchung), 'create')) return createLocal(untersuchung, data);
+      if (await writeLocal(getMethodApiName(untersuchung), 'create', data)) return createLocal(untersuchung, data);
       const url = new URL(`api/bwd/Untersuchungsverfahren/`, API_BASE_URL);
 
       data.type = getMethodApiName(untersuchung);
@@ -1248,7 +1306,7 @@ class ApiConnector {
       untersuchung: string,
       data: any,
     ): Promise<any> {
-      if (await writeLocal(getMethodApiName(untersuchung), 'update')) return updateLocal(untersuchung, id, data);
+      if (await writeLocal(getMethodApiName(untersuchung), 'update', id)) return updateLocal(untersuchung, id, data);
       const viaSync = await saveThroughSync(untersuchung, id, data);
       if (viaSync) return viaSync;
       const url = new URL(
@@ -1259,7 +1317,7 @@ class ApiConnector {
 
       const response = await fetch(url.toString(), {
         method: 'PATCH',
-        body: JSON.stringify(await withRequiredRelations(untersuchung, id, data)),
+        body: JSON.stringify(await withRequiredRelations(untersuchung, id, withoutUnsentMedia(data))),
         headers: await apiConnector.makeHeaders({
           'Content-Type': 'application/json',
         }),
@@ -1268,7 +1326,7 @@ class ApiConnector {
       if (!response.ok) {
         throw await apiConnector.createHttpError(response);
       }
-      return mirror(getMethodApiName(untersuchung), await response.json());
+      return mirrorUpdate(getMethodApiName(untersuchung), data, await response.json());
     },
   };
 }

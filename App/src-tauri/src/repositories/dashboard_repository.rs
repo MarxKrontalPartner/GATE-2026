@@ -113,7 +113,7 @@ pub async fn snapshot(db: &DatabaseConnection) -> Result<DashboardSnapshot, Stri
     let last_server_check = meta::Entity::find_by_id("last_server_check".to_string())
         .one(db).await.map_err(|e| e.to_string())?.map(|item| item.value);
     // Per synced form table: Bauwerke with offline changes not yet sent
-    // (client_sync_changes), records created offline (status "new"), or open
+    // (client_sync_changes), records created or deleted offline (status "new"/"deleted"), or open
     // conflicts from the last sync.
     let mut offline_changed: HashSet<i64> = HashSet::new();
     let mut sync_conflicts: HashSet<i64> = HashSet::new();
@@ -124,7 +124,7 @@ pub async fn snapshot(db: &DatabaseConnection) -> Result<DashboardSnapshot, Stri
             .into_iter().map(|row| row.row_pk).collect();
         changed.extend(record_state::Entity::find()
             .filter(record_state::Column::EntityTable.eq(*table))
-            .filter(record_state::Column::SyncStatus.eq("new"))
+            .filter(record_state::Column::SyncStatus.is_in(["new", "deleted"]))
             .all(db).await.map_err(|e| e.to_string())?
             .into_iter().map(|row| row.local_pk));
         let conflicting: HashSet<String> = conflicts::Entity::find()

@@ -32,9 +32,10 @@ export async function deleteLocal(resource: string, id: number): Promise<void> {
   await invoke('local_delete', { resource, id });
 }
 /**
- * Offline delete of one of the five synchronized investigation types:
- * a soft delete (is_deleted = true) that the next "Synchronisieren" sends
- * through the /sync/ patch. A record created offline is removed locally.
+ * Offline delete of a synchronized record, sent by the next "Synchronisieren":
+ * investigations and Untersuchungsstellen (with their investigations) as soft
+ * delete through the /sync/ patch, media as DELETE. A record created offline
+ * is only removed locally.
  */
 export async function softDeleteLocal(resource: string, id: number): Promise<void> {
   ensureNative();
@@ -74,10 +75,14 @@ async function fileToBase64(file: Blob): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+/**
+ * Saves a photo or file added offline. `metadata.link_field` is the field of the
+ * record (model_name/model_pk) it is added to, e.g. "bilder".
+ */
 export async function saveLocalMedia(metadata: LocalRecord, file: Blob): Promise<LocalRecord> {
   ensureNative();
   return invoke<LocalRecord>('local_save_media', {
-    metadata,
+    metadata: { ...metadata, datei: undefined, dateiname: file instanceof File ? file.name : null },
     contentBase64: await fileToBase64(file),
     mime: file.type || 'application/octet-stream',
   });
@@ -90,7 +95,8 @@ export async function attachLocalMedia(id: number, file: Blob): Promise<void> {
     mime: file.type || 'application/octet-stream',
   });
 }
-export async function localMediaBlobUrl(id: number): Promise<string> {
+/** Content of a local photo/file and the extension it is stored with. */
+export async function localMediaFile(id: number): Promise<{ blob: Blob; extension: string }> {
   ensureNative();
   const content = await invoke<string>('local_read_media', { id });
   const binary = atob(content);
@@ -98,5 +104,8 @@ export async function localMediaBlobUrl(id: number): Promise<string> {
   const meta = await getLocal('Media', id);
   const ext = String(meta.datei ?? '').split('.').pop()?.toLowerCase() ?? '';
   const mime = ({jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', pdf: 'application/pdf', mp4: 'video/mp4'} as Record<string, string>)[ext] ?? 'application/octet-stream';
-  return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  return { blob: new Blob([bytes], { type: mime }), extension: ext };
+}
+export async function localMediaBlobUrl(id: number): Promise<string> {
+  return URL.createObjectURL((await localMediaFile(id)).blob);
 }

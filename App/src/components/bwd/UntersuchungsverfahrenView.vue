@@ -218,7 +218,7 @@ const dialog = ref(false)
 
 // Map the filter refs to the UI components
 const initialUntersuchungsstelle = Number(route.query.untersuchungsstelle)
-const selectedUntersuchungsstelle = ref<number | null>(Number.isFinite(initialUntersuchungsstelle) && initialUntersuchungsstelle > 0 ? initialUntersuchungsstelle : null)
+const selectedUntersuchungsstelle = ref<number | null>(Number.isFinite(initialUntersuchungsstelle) && initialUntersuchungsstelle !== 0 ? initialUntersuchungsstelle : null)
 const selectedUntersuchungsverfahrenOptions = ref<Array<{ title: string; value: string }>>([])
 
 // Local filtering for all filter options

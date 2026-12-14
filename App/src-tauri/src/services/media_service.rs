@@ -1,6 +1,6 @@
 //! Local file bytes are stored beside SQLite in Tauri's application-data folder.
-//! They are never uploaded to Django by this module.
-use std::{fs, path::PathBuf};
+//! Files added offline are uploaded by the app's syncService.
+use std::{fs, path::{Path, PathBuf}};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 use tauri::Manager;
@@ -22,15 +22,37 @@ fn extension(mime: &str) -> &'static str {
     match mime { "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp", "application/pdf" => "pdf", "video/mp4" => "mp4", "text/plain" => "txt", _ => "bin" }
 }
 
+/// Keeps the extension of the original file name (docx, csv, … have no entry in
+/// `extension`); it decides how the file is shown and uploaded later.
+fn file_extension(name: Option<&str>, mime: &str) -> String {
+    name.and_then(|n| Path::new(n).extension()).and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map_or_else(|| extension(mime).to_owned(), str::to_lowercase)
+}
+
+/// Deletes files of removed media records. A file that cannot be deleted is only
+/// reported: the records are already gone.
+pub fn remove_files(app: &tauri::AppHandle, files: &[String]) {
+    let Ok(dir) = media_dir(app) else { return };
+    for name in files.iter().filter_map(|file| file.strip_prefix("local-media/")) {
+        if name.contains('/') || name.contains('\\') || name.contains("..") { continue; }
+        if let Err(e) = fs::remove_file(dir.join(name)) { eprintln!("[GATE] {name} not deleted: {e}"); }
+    }
+}
+
+/// Saves a photo or file added offline. `metadata`: the media fields plus
+/// `dateiname` (original file name) and `link_field` (field of the record given by
+/// model_name/model_pk it is added to, e.g. "bilder").
 pub async fn save(app: &tauri::AppHandle, db: &ClientDb, metadata: Value, content_base64: String, mime: String) -> Result<Value,String> {
     let bytes = decode(&content_base64)?;
-    let filename = format!("{}.{}", Uuid::new_v4(), extension(&mime));
+    let mut data = metadata.as_object().ok_or("Expected media metadata object")?.clone();
+    let filename = format!("{}.{}", Uuid::new_v4(),
+        file_extension(data.get("dateiname").and_then(Value::as_str), &mime));
     let filepath = media_dir(app)?.join(&filename);
     fs::write(&filepath, &bytes).map_err(|e| e.to_string())?;
-    let mut data = metadata.as_object().ok_or("Expected media metadata object")?.clone();
     data.insert("datei".into(), Value::String(format!("local-media/{filename}")));
     data.entry("hochgeladen_von").or_insert(Value::String("Offline client".into()));
-    let result = domain_repository::create(&db.0, domain_service::resource("Media")?, Value::Object(data)).await;
+    let result = domain_repository::create_media(&db.0, Value::Object(data)).await;
     if result.is_err() { let _ = fs::remove_file(&filepath); }
     result
 }
@@ -42,7 +64,8 @@ pub async fn attach(app: &tauri::AppHandle, db: &ClientDb, id: i64, content_base
         if !file.contains('/') && !file.contains('\\') && media_dir(app)?.join(file).exists() { return Ok(()); }
     }
     let bytes = decode(&content_base64)?;
-    let filename = format!("{}.{}", Uuid::new_v4(), extension(&mime));
+    let server_path = old.get("datei").and_then(Value::as_str);
+    let filename = format!("{}.{}", Uuid::new_v4(), file_extension(server_path, &mime));
     let filepath = media_dir(app)?.join(&filename);
     fs::write(&filepath, &bytes).map_err(|e| e.to_string())?;
     let data = serde_json::json!({"datei": format!("local-media/{filename}")});
@@ -59,4 +82,17 @@ pub async fn read(app: &tauri::AppHandle, db: &ClientDb, id: i64) -> Result<Stri
     if filename.contains('/') || filename.contains('\\') || filename.contains("..") { return Err("Invalid local media path".into()); }
     let bytes = fs::read(media_dir(app)?.join(filename)).map_err(|e| e.to_string())?;
     Ok(STANDARD.encode(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_extension;
+
+    #[test]
+    fn original_extension_is_kept_when_it_is_safe() {
+        assert_eq!(file_extension(Some("Prüfbericht 1.DOCX"), "application/octet-stream"), "docx");
+        assert_eq!(file_extension(Some("foto"), "image/jpeg"), "jpg");
+        assert_eq!(file_extension(Some("x.../../a b"), "image/png"), "png");
+        assert_eq!(file_extension(None, ""), "bin");
+    }
 }

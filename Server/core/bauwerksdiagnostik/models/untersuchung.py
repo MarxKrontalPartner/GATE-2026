@@ -116,7 +116,8 @@ class Untersuchungsverfahren(BaseModel):
 
 
 # Fields of every Untersuchungsverfahren that may be changed via the sync
-# endpoint (no M2M fields, no media links). Each form adds its own fields.
+# endpoint (no M2M fields: media are linked when they are uploaded, see
+# MediaViewSet.create). Each form adds its own fields.
 UNTERSUCHUNG_EDITABLE = [
     "datum",
     "zeit",
@@ -128,6 +129,7 @@ UNTERSUCHUNG_EDITABLE = [
     "projekt",
     "bauwerk",
     "is_deleted",
+    "titelBild",
 ]
 
 

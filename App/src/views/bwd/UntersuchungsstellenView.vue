@@ -299,7 +299,7 @@ const activeProjektId = computed<number | null>(() => {
 });
 const requestedStelleId = computed<number | null>(() => {
   const value = Number(route.query.stelle);
-  return route.query.stelle && Number.isSafeInteger(value) && value > 0 ? value : null;
+  return route.query.stelle && Number.isSafeInteger(value) && value !== 0 ? value : null;
 });
 
 const bauwerkName = computed(() => bauwerkStore.selectedBauwerk?.bezeichnung ?? 'Bauwerk');
@@ -339,7 +339,7 @@ const visibleMethodList = computed(() => {
   const ids = new Set(filteredUntersuchungsstellen.value.map(stelle => stelle.id));
   return methods.value.filter(method => {
     const stelleId = (method as UntersuchungsstelleMethodItem & { untersuchungsstelle?: number | null }).untersuchungsstelle;
-    return ids.has(stelleId ?? -1);
+    return stelleId != null && ids.has(stelleId);
   });
 });
 const bauwerkProgress = computed(() => toProgress(visibleMethodList.value));

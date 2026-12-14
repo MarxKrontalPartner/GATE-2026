@@ -19,7 +19,14 @@ use sea_orm::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::{entities, services::domain_service::{api_to_column_value, column_to_api, json_field, DomainResource, Relation}};
+use crate::{entities, services::domain_service::{
+    api_to_column_value, column_to_api, json_field, media_model_name, resource, sync_spec,
+    DomainResource, Relation, FORM_RESOURCES, MEDIA_FOREIGN_KEYS, MEDIA_LINK_TABLES, MEDIA_TABLE, STELLE_TABLE}};
+
+/// Subtype tables of media; they share the id of the media row.
+const MEDIA_CHILD_TABLES: &[&str] = &[
+    "bauwerksdiagnostik_imagemedia", "bauwerksdiagnostik_documentmedia", "bauwerksdiagnostik_messdateimedia",
+];
 
 #[derive(Clone)]
 struct ColumnInfo {
@@ -312,11 +319,58 @@ async fn attach_links<C: ConnectionTrait>(conn: &C, spec: DomainResource, row: &
     -> Result<(), String> {
     let Some(id) = row.get("id").and_then(Value::as_i64) else { return Ok(()); };
     for rel in spec.relations {
-        let ids = with_join!(rel.table, link_ids, conn, rel, id)?;
+        let mut ids = with_join!(rel.table, link_ids, conn, rel, id)?;
+        if rel.target_key == "media_id" { hide_deleted_media(conn, &mut ids).await?; }
         row.as_object_mut().ok_or("Row must be object")?
             .insert(rel.property.into(), Value::Array(ids));
     }
     Ok(())
+}
+
+/// Media deleted offline stay in the table until the server deleted them.
+async fn hide_deleted_media<C: ConnectionTrait>(conn: &C, ids: &mut Vec<Value>) -> Result<(), String> {
+    use entities::bauwerksdiagnostik_media as media;
+    if ids.is_empty() { return Ok(()); }
+    let deleted: Vec<i64> = media::Entity::find()
+        .filter(media::Column::IsDeleted.eq(true))
+        .filter(media::Column::Id.is_in(ids.iter().filter_map(Value::as_i64)))
+        .all(conn).await.map_err(|e| e.to_string())?
+        .into_iter().map(|m| m.id).collect();
+    ids.retain(|id| !id.as_i64().is_some_and(|id| deleted.contains(&id)));
+    Ok(())
+}
+
+/// Takes over the links the server returned. Media that were added offline and
+/// are not uploaded yet (temporary negative id) stay linked.
+async fn set_server_links<C: ConnectionTrait>(conn: &C, spec: DomainResource, id: i64,
+    input: &Map<String, Value>) -> Result<(), String> {
+    let mut links = input.clone();
+    for rel in spec.relations.iter().filter(|rel| rel.target_key == "media_id") {
+        if let Some(Value::Array(ids)) = links.get_mut(rel.property) {
+            let local = with_join!(rel.table, link_ids, conn, rel, id)?;
+            ids.extend(local.into_iter().filter(|v| v.as_i64().is_some_and(|v| v < 0)));
+        }
+    }
+    set_links(conn, spec, id, &links, true).await
+}
+
+/// Adds a media record to a media field (e.g. `bilder`) of the record it belongs to.
+async fn link_media<C: ConnectionTrait>(conn: &C, owner: DomainResource, owner_id: i64,
+    field: &str, media_id: i64) -> Result<(), String> {
+    let rel = owner.relations.iter()
+        .find(|rel| rel.property == field && rel.target_key == "media_id")
+        .ok_or_else(|| format!("{field} is no media field of {}", owner.table))?;
+    with_join!(rel.table, write_links, conn, rel, owner_id, &[Value::from(media_id)], false)
+}
+
+/// The media field of `owner` that contains the media record, if any.
+pub(crate) async fn media_link_field<C: ConnectionTrait>(conn: &C, owner: DomainResource,
+    owner_id: i64, media_id: i64) -> Result<Option<&'static str>, String> {
+    for rel in owner.relations.iter().filter(|rel| rel.target_key == "media_id") {
+        let ids = with_join!(rel.table, link_ids, conn, rel, owner_id)?;
+        if ids.iter().any(|id| id.as_i64() == Some(media_id)) { return Ok(Some(rel.property)); }
+    }
+    Ok(None)
 }
 
 async fn set_links<C: ConnectionTrait>(conn: &C, spec: DomainResource, id: i64,
@@ -450,36 +504,67 @@ pub async fn get(db: &DatabaseConnection, spec: DomainResource, id: i64)
     Ok(row)
 }
 
+pub(crate) async fn find<C: ConnectionTrait>(conn: &C, spec: DomainResource, id: i64)
+    -> Result<Option<Value>, String> {
+    with_domain!(spec.table, find_one, conn, id)
+}
+
 pub async fn create(db: &DatabaseConnection, spec: DomainResource, payload: Value)
     -> Result<Value, String> {
     let txn = db.begin().await.map_err(|e| e.to_string())?;
-    let mut id = with_domain!(spec.table, write_row, &txn, spec, &payload, None, false)?;
-    if spec.table == "bauwerksdiagnostik_media" { media_child_save(&txn, id, &payload).await?; }
-    set_links(&txn, spec, id, payload.as_object().ok_or("Expected object")?, true).await?;
-    // Synced tables are only created locally when offline: the record gets a
-    // temporary negative id (the server assigns the real one), the status "new"
-    // and a "create" row in client_sync_outbox.
-    if crate::services::domain_service::sync_spec(spec.table).is_some() {
-        let temp = next_temp_id(&txn, spec.table).await?;
-        remap_id(&txn, spec, id, temp).await?;
-        crate::repositories::sync_repository::record_create(&txn, spec.table, temp).await?;
-        id = temp;
+    let id = create_in(&txn, spec, &payload).await?;
+    txn.commit().await.map_err(|e| e.to_string())?;
+    get(db, spec, id).await
+}
+
+/// Media added offline, linked to its record through the payload's `link_field`.
+pub async fn create_media(db: &DatabaseConnection, payload: Value) -> Result<Value, String> {
+    let spec = resource("Media")?;
+    let txn = db.begin().await.map_err(|e| e.to_string())?;
+    let id = create_in(&txn, spec, &payload).await?;
+    if let Some(field) = payload["link_field"].as_str() {
+        let owner = resource(payload["model_name"].as_str().unwrap_or_default())?;
+        let owner_id = payload["model_pk"].as_i64().ok_or("Media requires model_pk")?;
+        link_media(&txn, owner, owner_id, field, id).await?;
     }
     txn.commit().await.map_err(|e| e.to_string())?;
     get(db, spec, id).await
 }
 
-/// Next temporary id for a record created offline: -1, -2, … (never used by the server).
-async fn next_temp_id<C: ConnectionTrait>(conn: &C, table: &str) -> Result<i64, String> {
-    let row = conn.query_one_raw(stmt(format!("SELECT MIN(id) AS lowest FROM {}", quote(table)), vec![]))
-        .await.map_err(|e| e.to_string())?;
-    let lowest: Option<i64> = row.map(|r| r.try_get("", "lowest")).transpose()
-        .map_err(|e| e.to_string())?.flatten();
-    Ok(lowest.unwrap_or(0).min(0) - 1)
+async fn create_in<C: ConnectionTrait>(txn: &C, spec: DomainResource, payload: &Value)
+    -> Result<i64, String> {
+    let mut id = with_domain!(spec.table, write_row, txn, spec, payload, None, false)?;
+    if spec.table == "bauwerksdiagnostik_media" { media_child_save(txn, id, payload).await?; }
+    set_links(txn, spec, id, payload.as_object().ok_or("Expected object")?, true).await?;
+    // Synced tables are only created locally when offline: the record gets a
+    // temporary negative id (the server assigns the real one), the status "new"
+    // and a "create" row in client_sync_outbox.
+    if crate::services::domain_service::sync_spec(spec.table).is_some() {
+        let temp = next_temp_id(txn, spec.table).await?;
+        remap_id(txn, spec, id, temp).await?;
+        crate::repositories::sync_repository::record_create(txn, spec.table, temp).await?;
+        id = temp;
+    }
+    Ok(id)
 }
 
-/// Changes a record's id everywhere it is stored locally: the record, its link
-/// tables and the sync tables. Used for temporary ids of offline-created
+/// Next temporary id for a record created offline: -1, -2, … (never used by the
+/// server, and never used twice on this device, see `client_temp_ids`).
+async fn next_temp_id<C: ConnectionTrait>(conn: &C, table: &str) -> Result<i64, String> {
+    let row = conn.query_one_raw(stmt(format!(
+        "SELECT MIN(COALESCE((SELECT MIN(id) FROM {}), 0), \
+         COALESCE((SELECT last_id FROM client_temp_ids WHERE table_name = ?), 0), 0) AS lowest",
+        quote(table)), vec![table.into()])).await.map_err(|e| e.to_string())?
+        .ok_or("No temporary id")?;
+    let next = row.try_get::<i64>("", "lowest").map_err(|e| e.to_string())? - 1;
+    conn.execute_raw(stmt("INSERT INTO client_temp_ids (table_name, last_id) VALUES (?, ?) \
+        ON CONFLICT(table_name) DO UPDATE SET last_id = excluded.last_id".into(),
+        vec![table.into(), next.into()])).await.map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+/// Changes a record's id: the record itself, its link tables and the sync tables
+/// (references from other records: `remap_references`). Used for temporary ids of offline-created
 /// records (local → temporary, temporary → server id).
 pub(crate) async fn remap_id<C: ConnectionTrait>(conn: &C, spec: DomainResource, from: i64, to: i64)
     -> Result<(), String> {
@@ -490,6 +575,12 @@ pub(crate) async fn remap_id<C: ConnectionTrait>(conn: &C, spec: DomainResource,
     for rel in spec.relations {
         exec(format!("UPDATE {} SET {} = ? WHERE {} = ?", quote(rel.table), quote(rel.parent_key), quote(rel.parent_key)),
             vec![to.into(), from.into()]).await.map_err(|e| e.to_string())?;
+    }
+    if spec.table == MEDIA_TABLE {
+        for child in MEDIA_CHILD_TABLES {
+            exec(format!("UPDATE {child} SET media_ptr_id = ? WHERE media_ptr_id = ?"),
+                vec![to.into(), from.into()]).await.map_err(|e| e.to_string())?;
+        }
     }
     let (to_pk, from_pk) = (to.to_string(), from.to_string());
     for (table, pk_col, table_col) in [
@@ -504,26 +595,66 @@ pub(crate) async fn remap_id<C: ConnectionTrait>(conn: &C, spec: DomainResource,
     Ok(())
 }
 
+/// A record created offline got its server id: everything that refers to its
+/// temporary id (`from`) now refers to `to`, including unsent changes.
+pub(crate) async fn remap_references<C: ConnectionTrait>(conn: &C, table: &str, from: i64, to: i64)
+    -> Result<(), String> {
+    let mut columns: Vec<(&str, &str)> = Vec::new();
+    let mut fields: &[&str] = &[];
+    if table == MEDIA_TABLE {
+        columns.extend(MEDIA_LINK_TABLES.iter().map(|t| (*t, "media_id")));
+        columns.extend(MEDIA_FOREIGN_KEYS.iter().map(|(t, column, _)| (*t, *column)));
+        fields = &["titelBild", "pruefbericht"];
+    } else {
+        if table == STELLE_TABLE {
+            for name in FORM_RESOURCES { columns.push((resource(name)?.table, "untersuchungsstelle_id")); }
+            fields = &["untersuchungsstelle"];
+        }
+        conn.execute_raw(stmt(format!("UPDATE {MEDIA_TABLE} SET model_pk = ? \
+            WHERE model_pk = ? AND LOWER(model_name) = ?"),
+            vec![to.into(), from.into(), media_model_name(table).into()]))
+            .await.map_err(|e| e.to_string())?;
+    }
+    for (table, column) in columns {
+        conn.execute_raw(stmt(format!("UPDATE {} SET {} = ? WHERE {} = ?",
+            quote(table), quote(column), quote(column)), vec![to.into(), from.into()]))
+            .await.map_err(|e| e.to_string())?;
+    }
+    for field in fields {
+        conn.execute_raw(stmt("UPDATE client_sync_changes SET new_value = ? \
+            WHERE column_name = ? AND new_value = ?".into(),
+            vec![to.to_string().into(), (*field).into(), from.to_string().into()]))
+            .await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub async fn update(db: &DatabaseConnection, spec: DomainResource, id: i64, payload: Value)
     -> Result<Value, String> {
     let txn = db.begin().await.map_err(|e| e.to_string())?;
-    let sync = crate::services::domain_service::sync_spec(spec.table);
-    let before = match sync {
-        Some(_) => with_domain!(spec.table, find_one, &txn, id)?,
-        None => None,
-    };
-    with_domain!(spec.table, write_row, &txn, spec, &payload, Some(id), false)?;
-    if spec.table == "bauwerksdiagnostik_media" { media_child_save(&txn, id, &payload).await?; }
-    set_links(&txn, spec, id, payload.as_object().ok_or("Expected object")?, true).await?;
-    // Record the changed sync fields in the outbox, in the same transaction.
-    if let (Some(sync), Some(before)) = (sync, before) {
-        let after = with_domain!(spec.table, find_one, &txn, id)?
-            .ok_or_else(|| format!("Record {id} not found"))?;
-        crate::repositories::sync_repository::record_update(
-            &txn, spec.table, id, sync.fields, &before, &after).await?;
-    }
+    update_in(&txn, spec, id, payload).await?;
     txn.commit().await.map_err(|e| e.to_string())?;
     get(db, spec, id).await
+}
+
+async fn update_in<C: ConnectionTrait>(txn: &C, spec: DomainResource, id: i64, payload: Value)
+    -> Result<(), String> {
+    let sync = crate::services::domain_service::sync_spec(spec.table);
+    let before = match sync {
+        Some(_) => with_domain!(spec.table, find_one, txn, id)?,
+        None => None,
+    };
+    with_domain!(spec.table, write_row, txn, spec, &payload, Some(id), false)?;
+    if spec.table == "bauwerksdiagnostik_media" { media_child_save(txn, id, &payload).await?; }
+    set_links(txn, spec, id, payload.as_object().ok_or("Expected object")?, true).await?;
+    // Record the changed sync fields in the outbox, in the same transaction.
+    if let (Some(sync), Some(before)) = (sync, before) {
+        let after = with_domain!(spec.table, find_one, txn, id)?
+            .ok_or_else(|| format!("Record {id} not found"))?;
+        crate::repositories::sync_repository::record_update(
+            txn, spec.table, id, sync.fields, &before, &after).await?;
+    }
+    Ok(())
 }
 
 /// Writes server data into an existing local row without recording an
@@ -536,11 +667,14 @@ pub(crate) async fn apply_server_row<C: ConnectionTrait>(conn: &C, spec: DomainR
         .ok_or_else(|| format!("Record {id} not found"))?;
     let target = full.as_object_mut().ok_or("Expected object row")?;
     for (key, value) in row.as_object().ok_or("Expected object payload")? {
+        // The local path of a media file is kept; the server sends its own URL.
+        if spec.table == MEDIA_TABLE && key == "datei" { continue; }
         if target.contains_key(key) {
             target.insert(key.clone(), value.clone());
         }
     }
     with_domain!(spec.table, write_row, conn, spec, &full, Some(id), false)?;
+    if spec.table == MEDIA_TABLE { media_child_save(conn, id, row).await?; }
     Ok(())
 }
 
@@ -564,9 +698,7 @@ pub async fn mirror(db: &DatabaseConnection, spec: DomainResource, records: Vec<
     online_save: bool) -> Result<MirrorResult, String> {
     use crate::repositories::sync_repository;
     let mut result = MirrorResult::default();
-    // Media rows need their file contents; they are not mirrored here.
-    if spec.table == "bauwerksdiagnostik_media" { return Ok(result); }
-    let synced = crate::services::domain_service::sync_spec(spec.table).is_some();
+    let synced = sync_spec(spec.table).is_some();
     for record in &records {
         let id = record.get("id").and_then(Value::as_i64).ok_or("Mirror requires an id")?;
         let txn = db.begin().await.map_err(|e| e.to_string())?;
@@ -581,6 +713,14 @@ pub async fn mirror(db: &DatabaseConnection, spec: DomainResource, records: Vec<
             apply_server_row(&txn, spec, id, record).await?;
         } else {
             with_domain!(spec.table, write_row, &txn, spec, record, None, true)?;
+            // The file itself is stored separately (`media_service::attach`).
+            if spec.table == MEDIA_TABLE { media_child_save(&txn, id, record).await?; }
+        }
+        // A photo deleted offline does not come back as title picture or report.
+        for (table, column, _) in MEDIA_FOREIGN_KEYS.iter().filter(|(table, _, _)| *table == spec.table) {
+            txn.execute_raw(stmt(format!("UPDATE {table} SET {column} = NULL WHERE id = ? \
+                AND {column} IN (SELECT id FROM {MEDIA_TABLE} WHERE is_deleted = 1)"), vec![id.into()]))
+                .await.map_err(|e| e.to_string())?;
         }
         if synced {
             if online_save {
@@ -597,7 +737,7 @@ pub async fn mirror(db: &DatabaseConnection, spec: DomainResource, records: Vec<
         // database must not undo the saved row itself.
         if let Some(obj) = record.as_object() {
             let txn = db.begin().await.map_err(|e| e.to_string())?;
-            match set_links(&txn, spec, id, obj, true).await {
+            match set_server_links(&txn, spec, id, obj).await {
                 Ok(()) => { let _ = txn.commit().await; }
                 Err(_) => { let _ = txn.rollback().await; }
             }
@@ -606,36 +746,151 @@ pub async fn mirror(db: &DatabaseConnection, spec: DomainResource, records: Vec<
     Ok(result)
 }
 
-/// Offline delete of a synchronized investigation.
-/// - Record already on the server: soft delete (`is_deleted = true`). `update`
-///   records it as a field change, so the next sync sends
+/// Files (`datei`) of local media that were removed; the caller deletes them
+/// after the transaction.
+pub type RemovedFiles = Vec<String>;
+
+/// Offline delete of an investigation or Untersuchungsstelle.
+/// - Record already on the server: soft delete (`is_deleted = true`). It is
+///   recorded as a field change, so the next sync sends
 ///   `{"field": "is_deleted", "base": false, "new": true}` through `/sync/`.
 /// - Record created offline (status "new"): it never reached the server, so it
 ///   is removed locally together with its pending create – nothing is sent.
+/// - An Untersuchungsstelle takes its investigations along, like on the server.
 pub async fn soft_delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
-    -> Result<(), String> {
-    use crate::repositories::sync_repository;
-    if crate::services::domain_service::sync_spec(spec.table).is_none() {
+    -> Result<RemovedFiles, String> {
+    if sync_spec(spec.table).is_none() || spec.table == MEDIA_TABLE {
         return Err(format!("{} cannot be deleted offline", spec.table));
     }
     let txn = db.begin().await.map_err(|e| e.to_string())?;
-    if sync_repository::is_offline_create(&txn, spec.table, id).await? {
-        delete_in(&txn, spec, id).await?;
-        sync_repository::forget_offline_create(&txn, spec.table, id).await?;
-        return txn.commit().await.map_err(|e| e.to_string());
+    let mut files = Vec::new();
+    for (form, form_id) in investigations_of(&txn, spec, id).await? {
+        files.extend(soft_delete_in(&txn, form, form_id).await?);
     }
-    // Other unsent edits and old conflicts of this record are dropped, so the
-    // sync sends only the delete and a conflict on another field cannot block it.
-    sync_repository::discard_pending(&txn, spec.table, id).await?;
+    files.extend(soft_delete_in(&txn, spec, id).await?);
     txn.commit().await.map_err(|e| e.to_string())?;
-    update(db, spec, id, serde_json::json!({ "is_deleted": true })).await.map(|_| ())
+    Ok(files)
 }
 
-pub async fn delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
-    -> Result<(), String> {
+async fn soft_delete_in<C: ConnectionTrait>(txn: &C, spec: DomainResource, id: i64)
+    -> Result<RemovedFiles, String> {
+    use crate::repositories::sync_repository;
+    if sync_repository::is_offline_create(txn, spec.table, id).await? {
+        return delete_record(txn, spec, id).await;
+    }
+    let files = delete_unsent_media(txn, spec.table, id).await?;
+    // Other unsent edits and old conflicts of this record are dropped, so the
+    // sync sends only the delete and a conflict on another field cannot block it.
+    sync_repository::discard_pending(txn, spec.table, id).await?;
+    update_in(txn, spec, id, serde_json::json!({ "is_deleted": true })).await?;
+    Ok(files)
+}
+
+/// The visible investigations of an Untersuchungsstelle (none for other records).
+async fn investigations_of<C: ConnectionTrait>(conn: &C, spec: DomainResource, id: i64)
+    -> Result<Vec<(DomainResource, i64)>, String> {
+    let mut found = Vec::new();
+    if spec.table != STELLE_TABLE { return Ok(found); }
+    for name in FORM_RESOURCES {
+        let form = resource(name)?;
+        let filter = [("untersuchungsstelle_id".to_string(), Value::from(id))];
+        let rows = with_domain!(form.table, find_rows, conn, &filter)?;
+        found.extend(rows.iter().filter_map(|row| row["id"].as_i64()).map(|id| (form, id)));
+    }
+    Ok(found)
+}
+
+/// Removes the media of a record that were added offline and never uploaded.
+async fn delete_unsent_media<C: ConnectionTrait>(txn: &C, owner_table: &str, owner_id: i64)
+    -> Result<RemovedFiles, String> {
+    let rows = txn.query_all_raw(stmt(format!("SELECT id, datei FROM {MEDIA_TABLE} \
+        WHERE id < 0 AND model_pk = ? AND LOWER(model_name) = ?"),
+        vec![owner_id.into(), media_model_name(owner_table).into()]))
+        .await.map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    for row in rows {
+        let id: i64 = row.try_get("", "id").map_err(|e| e.to_string())?;
+        files.push(row.try_get("", "datei").map_err(|e| e.to_string())?);
+        delete_in(txn, resource("Media")?, id).await?;
+        crate::repositories::sync_repository::forget_record(txn, MEDIA_TABLE, id).await?;
+    }
+    Ok(files)
+}
+
+/// Removes a local record with its unsent media and all its sync data.
+pub(crate) async fn delete_record<C: ConnectionTrait>(txn: &C, spec: DomainResource, id: i64)
+    -> Result<RemovedFiles, String> {
+    let mut files = Vec::new();
+    if spec.table == MEDIA_TABLE {
+        if let Some(row) = with_domain!(spec.table, find_one, txn, id)? {
+            files.extend(row["datei"].as_str().map(str::to_owned));
+        }
+    } else {
+        files = delete_unsent_media(txn, spec.table, id).await?;
+    }
+    if spec.table == STELLE_TABLE {
+        // Investigations that stay (soft-deleted ones) must not refer to a missing row.
+        for name in FORM_RESOURCES {
+            txn.execute_raw(stmt(format!("UPDATE {} SET untersuchungsstelle_id = NULL \
+                WHERE untersuchungsstelle_id = ?", resource(name)?.table), vec![id.into()]))
+                .await.map_err(|e| e.to_string())?;
+        }
+    }
+    delete_in(txn, spec, id).await?;
+    if sync_spec(spec.table).is_some() {
+        crate::repositories::sync_repository::forget_record(txn, spec.table, id).await?;
+    }
+    Ok(files)
+}
+
+/// Offline delete of a photo or file.
+/// - On the server: hidden and unlinked now, deleted there by the next sync.
+/// - Added offline and never uploaded: removed locally, nothing is sent.
+pub async fn delete_media_offline(db: &DatabaseConnection, id: i64) -> Result<RemovedFiles, String> {
+    use crate::repositories::sync_repository;
+    let spec = resource("Media")?;
     let txn = db.begin().await.map_err(|e| e.to_string())?;
-    delete_in(&txn, spec, id).await?;
-    txn.commit().await.map_err(|e| e.to_string())
+    let files = if sync_repository::is_offline_create(&txn, spec.table, id).await? {
+        delete_record(&txn, spec, id).await?
+    } else {
+        detach_media(&txn, id, false).await?;
+        sync_repository::discard_pending(&txn, spec.table, id).await?;
+        with_domain!(spec.table, write_row, &txn, spec, &serde_json::json!({ "is_deleted": true }), Some(id), false)?;
+        sync_repository::record_delete(&txn, spec.table, id).await?;
+        Vec::new()
+    };
+    txn.commit().await.map_err(|e| e.to_string())?;
+    Ok(files)
+}
+
+/// Removes a record from the local database, e.g. after it was deleted on the server.
+pub async fn delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
+    -> Result<RemovedFiles, String> {
+    let txn = db.begin().await.map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    for (form, form_id) in investigations_of(&txn, spec, id).await? {
+        files.extend(delete_record(&txn, form, form_id).await?);
+    }
+    files.extend(delete_record(&txn, spec, id).await?);
+    txn.commit().await.map_err(|e| e.to_string())?;
+    Ok(files)
+}
+
+/// Removes a media record from all link tables and title-picture/report fields.
+/// `on_server`: the server no longer has it either (see `forget_media_reference`).
+async fn detach_media<C: ConnectionTrait>(txn: &C, id: i64, on_server: bool) -> Result<(), String> {
+    for table in MEDIA_LINK_TABLES {
+        with_join!(*table, delete_media_links, txn, id)?;
+    }
+    // A few Django polymorphic references have no modeled relation in SeaORM.
+    // Keep their nulling narrowly isolated; never expose user-provided SQL names.
+    for (table, column, field) in MEDIA_FOREIGN_KEYS {
+        txn.execute_raw(stmt(
+            format!("UPDATE {table} SET {column}=NULL WHERE {column}=?"), vec![id.into()],
+        )).await.map_err(|e| e.to_string())?;
+        crate::repositories::sync_repository::forget_media_reference(txn, table, field, id, on_server).await?;
+    }
+    Ok(())
 }
 
 /// Hard delete of a local record and its links, inside the caller's transaction.
@@ -652,39 +907,8 @@ async fn delete_in<C: ConnectionTrait>(txn: &C, spec: DomainResource, id: i64)
     for rel in spec.relations {
         with_join!(rel.table, erase_parent_links, txn, rel, id)?;
     }
-    if spec.table == "bauwerksdiagnostik_media" {
-        for table in [
-            "bauwerksdiagnostik_bohrkern_fotos",
-            "bauwerksdiagnostik_chloridanalyse_bilder",
-            "bauwerksdiagnostik_chloridanalyse_pruefberichte",
-            "bauwerksdiagnostik_druckfestigkeitspruefung_bilder",
-            "bauwerksdiagnostik_kernbohrung_bilder",
-            "bauwerksdiagnostik_probe_foto",
-            "bauwerksdiagnostik_rissbreitenmessung_bilder",
-            "bauwerksdiagnostik_rueckprallhammer_bilder",
-            "bauwerksdiagnostik_rueckprallhammer_messprotokolle",
-            "bauwerksdiagnostik_untersuchungsstelle_media",
-        ] {
-            with_join!(table, delete_media_links, txn, id)?;
-        }
-        // A few Django polymorphic references have no modeled relation in SeaORM.
-        // Keep their nulling narrowly isolated; never expose user-provided SQL names.
-        for table in [
-            "bauwerksdiagnostik_chloridanalyse",
-            "bauwerksdiagnostik_druckfestigkeitspruefung",
-            "bauwerksdiagnostik_kernbohrung",
-            "bauwerksdiagnostik_rissbreitenmessung",
-            "bauwerksdiagnostik_rueckprallhammer",
-        ] {
-            txn.execute_raw(stmt(
-                format!("UPDATE {table} SET titelBild_id=NULL WHERE titelBild_id=?"),
-                vec![id.into()],
-            )).await.map_err(|e| e.to_string())?;
-        }
-        txn.execute_raw(stmt(
-            "UPDATE bauwerksdiagnostik_druckfestigkeitspruefung SET pruefbericht_id=NULL WHERE pruefbericht_id=?".into(),
-            vec![id.into()],
-        )).await.map_err(|e| e.to_string())?;
+    if spec.table == MEDIA_TABLE {
+        detach_media(txn, id, true).await?;
         for kind in ["image", "document", "messdatei"] {
             match kind {
                 "image" => { entities::bauwerksdiagnostik_imagemedia::Entity::delete_many()
@@ -767,6 +991,7 @@ mod tests {
             abstand2: None,
             bauwerk_id: 10,
             projekt_id: Some(20),
+            is_deleted: false,
         };
         let api = entity_json::<entities::bauwerksdiagnostik_untersuchungsstelle::Entity>(&row).unwrap();
         assert_eq!(api["bauwerk"], json!(10));

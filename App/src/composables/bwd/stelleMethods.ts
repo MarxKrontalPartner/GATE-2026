@@ -22,9 +22,10 @@ export function flattenStelleMethods(grouped: GroupedStelleMethods): StelleMetho
         const id = Number(row.id);
         const stelleId = row.untersuchungsstelle === null || row.untersuchungsstelle === undefined
           ? null : Number(row.untersuchungsstelle);
-        if (!Number.isSafeInteger(id) || id <= 0) continue;
+        // Negative: created offline, not on the server yet.
+        if (!Number.isSafeInteger(id) || id === 0) continue;
         result.push({ id, type, category,
-          untersuchungsstelle: Number.isSafeInteger(stelleId) && (stelleId as number) > 0 ? stelleId : null,
+          untersuchungsstelle: Number.isSafeInteger(stelleId) && stelleId !== 0 ? stelleId : null,
           datum: typeof row.datum === 'string' ? row.datum : null,
           abgeschlossen: row.abgeschlossen === true ? true : row.abgeschlossen === false ? false : null,
           sort_order: Number(row.sort_order) || 0,

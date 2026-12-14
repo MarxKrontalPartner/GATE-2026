@@ -231,6 +231,7 @@ async function uploadFile(img: any) {
             "name": img.name,
             "bauwerk": currentUntersuchung.value.bauwerk,
             "type": img.type,
+            "link_field": "pruefberichte",
         }
   const resp = await apiConnector.uploadMedia("bwd", data);
   if (resp) {

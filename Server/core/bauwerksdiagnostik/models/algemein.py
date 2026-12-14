@@ -83,6 +83,16 @@ class Media(BaseModel):
         related_name="media",
     )
 
+    # Set by the app for media created offline. Sending the same upload again
+    # (the first answer was lost) returns the existing record, not a copy.
+    client_uuid = models.UUIDField(blank=True, null=True, unique=True)
+    # Incremented on every successful submit of the sync endpoint
+    version = models.PositiveIntegerField(default=1)
+
+    # Fields that may be changed via the sync endpoint. Files are uploaded with
+    # POST and removed with DELETE.
+    EDITABLE = ["name", "beschreibung", "local_id"]
+
     # File deletion handled via signals (post_delete) to ensure CASCADE + bulk deletes are covered.
 
 

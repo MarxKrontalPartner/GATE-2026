@@ -144,7 +144,8 @@ async function createUntersuchung() {
       datum: datum.value, zeit: zeit.value, bemerkung: bemerkung.value,
     });
     const created = await store.createUntersuchung(selectedArt, selectedMethod, payload);
-    if (!Number.isSafeInteger(Number(created?.id)) || Number(created.id) <= 0) {
+    // Created offline: negative id until it is synchronized.
+    if (!Number.isSafeInteger(Number(created?.id)) || Number(created.id) === 0) {
       throw new Error('Die Untersuchung wurde nicht mit einer gültigen ID zurückgegeben.');
     }
     showDialog.value = false;

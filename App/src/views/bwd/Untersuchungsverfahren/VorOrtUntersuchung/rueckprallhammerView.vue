@@ -176,6 +176,7 @@ async function uploadMessprotokoll(file: any) {
     "name": file.name,
     "bauwerk": currentUntersuchung.value.bauwerk,
     "type": file.type,
+    "link_field": "messprotokolle",
   }
   const resp = await apiConnector.uploadMedia("bwd", data);
   if (resp) {

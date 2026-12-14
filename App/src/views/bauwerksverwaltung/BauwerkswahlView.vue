@@ -158,10 +158,10 @@ async function synchronize(name: string, id: number) {
     //    unsent changes or a conflict are kept as they are and listed.
     const { records, kept } = await downloadBauwerk(id);
     const parts = [
-      ...(created ? [`${created} neue Messung(en) angelegt`] : []),
+      ...(created ? [`${created} neue(r) Datensatz/Datensätze angelegt`] : []),
       !sent ? (created ? 'keine weiteren Änderungen' : 'keine offline Änderungen')
         : failed ? 'einige Änderungen konnten nicht übertragen werden'
-        : `${sent - conflicts} Messung(en) übertragen`,
+        : `${sent - conflicts} Änderung(en) übertragen`,
       ...(conflicts ? [`${conflicts} Konflikt(e) – auf dem Server inzwischen geändert`] : []),
       `${records} Datensätze vom Server aktualisiert`,
     ];

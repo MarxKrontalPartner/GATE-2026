@@ -51,6 +51,47 @@ const DRUCK: &[Relation] = &[
     rel("bilder", "bauwerksdiagnostik_druckfestigkeitspruefung_bilder", "druckfestigkeitspruefung_id", "media_id"),
 ];
 
+pub const STELLE_TABLE: &str = "bauwerksdiagnostik_untersuchungsstelle";
+pub const MEDIA_TABLE: &str = "bauwerksdiagnostik_media";
+
+/// The investigation tables; each has a foreign key to an Untersuchungsstelle.
+pub const FORM_RESOURCES: &[&str] = &[
+    "Rueckprallhammer", "Kernbohrung", "Rissbreitenmessung", "Chloridanalyse", "Druckfestigkeitspruefung",
+];
+
+/// Foreign keys from investigations to a single media record: (table, column, API field).
+pub const MEDIA_FOREIGN_KEYS: &[(&str, &str, &str)] = &[
+    ("bauwerksdiagnostik_rueckprallhammer", "titelBild_id", "titelBild"),
+    ("bauwerksdiagnostik_kernbohrung", "titelBild_id", "titelBild"),
+    ("bauwerksdiagnostik_rissbreitenmessung", "titelBild_id", "titelBild"),
+    ("bauwerksdiagnostik_chloridanalyse", "titelBild_id", "titelBild"),
+    ("bauwerksdiagnostik_druckfestigkeitspruefung", "titelBild_id", "titelBild"),
+    ("bauwerksdiagnostik_druckfestigkeitspruefung", "pruefbericht_id", "pruefbericht"),
+];
+
+/// Link tables between records and their media.
+pub const MEDIA_LINK_TABLES: &[&str] = &[
+    "bauwerksdiagnostik_bohrkern_fotos",
+    "bauwerksdiagnostik_chloridanalyse_bilder",
+    "bauwerksdiagnostik_chloridanalyse_pruefberichte",
+    "bauwerksdiagnostik_druckfestigkeitspruefung_bilder",
+    "bauwerksdiagnostik_kernbohrung_bilder",
+    "bauwerksdiagnostik_probe_foto",
+    "bauwerksdiagnostik_rissbreitenmessung_bilder",
+    "bauwerksdiagnostik_rueckprallhammer_bilder",
+    "bauwerksdiagnostik_rueckprallhammer_messprotokolle",
+    "bauwerksdiagnostik_untersuchungsstelle_media",
+];
+
+/// Synced fields that refer to another synchronized record. While that record
+/// has a temporary (negative) id, the field cannot be sent.
+pub const SYNCED_REFERENCES: &[&str] = &["untersuchungsstelle", "titelBild", "pruefbericht"];
+
+/// `model_name` (lower case) of media that belong to a record of `table`.
+pub fn media_model_name(table: &str) -> &str {
+    table.strip_prefix("bauwerksdiagnostik_").unwrap_or(table)
+}
+
 pub fn resource(name: &str) -> Result<DomainResource, String> {
     let lowered = name.trim().to_lowercase();
     let (table, relations): (&'static str, &'static [Relation]) = match lowered.as_str() {
@@ -85,35 +126,42 @@ pub struct SyncSpec {
 }
 
 // Sync field lists: must match the server models' EDITABLE lists (API names,
-// no M2M fields, no media links). Common fields first, then the form's own.
+// no M2M fields). Media links (bilder, …) are set when the file is uploaded. Common fields first, then the form's own.
 const RUECK_SYNC_FIELDS: &[&str] = &[
     "hammertyp", "schlagrichtung", "oberflaecheGeschliffen", "kalibriertAm",
     "messreihe", "medianRueckprallwert", "datum", "zeit", "bemerkung",
     "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
-    "untersuchungsstelle", "projekt", "bauwerk",
+    "untersuchungsstelle", "projekt", "bauwerk", "titelBild",
 ];
 const KERN_SYNC_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
-    "untersuchungsstelle", "projekt", "bauwerk",
+    "untersuchungsstelle", "projekt", "bauwerk", "titelBild",
     "durchmesser", "bohrlaenge", "neigungswinkel", "kuehlung", "verschlussmaterial",
     "bohrkern", "schichtaufbau", "bewehrungAngeschnitten", "kernVollstaendig",
 ];
 const RISS_SYNC_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
-    "untersuchungsstelle", "projekt", "bauwerk",
+    "untersuchungsstelle", "projekt", "bauwerk", "titelBild",
     "messmittel", "risse", "maxRissbreite", "monitoringEmpfohlen",
 ];
 const CHLOR_SYNC_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
-    "untersuchungsstelle", "projekt", "bauwerk",
+    "untersuchungsstelle", "projekt", "bauwerk", "titelBild",
     "probe", "pruefstelle", "analyseverfahren", "chloridgehaltZement",
     "zementgehaltAnnahme", "grenzwertUeberschritten",
 ];
 const DRUCK_SYNC_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
-    "untersuchungsstelle", "projekt", "bauwerk",
+    "untersuchungsstelle", "projekt", "bauwerk", "titelBild",
     "probe", "pruefalter", "lagerung", "bruchlast", "druckfestigkeit", "bruchbild",
+    "pruefbericht",
 ];
+const STELLE_SYNC_FIELDS: &[&str] = &[
+    "name", "bemerkung", "lagenbezugHoehe", "hoehe", "lagenbezugAbstand1", "abstand1",
+    "lagenbezugAbstand2", "abstand2", "projekt", "bauwerk", "is_deleted",
+];
+// Offline deletes of media are sent with DELETE, not as a field.
+const MEDIA_SYNC_FIELDS: &[&str] = &["name", "beschreibung", "local_id"];
 
 /// All tables that are synchronized field by field (offline edit and create).
 pub const SYNCED_TABLES: &[&str] = &[
@@ -122,6 +170,8 @@ pub const SYNCED_TABLES: &[&str] = &[
     "bauwerksdiagnostik_rissbreitenmessung",
     "bauwerksdiagnostik_chloridanalyse",
     "bauwerksdiagnostik_druckfestigkeitspruefung",
+    STELLE_TABLE,
+    MEDIA_TABLE,
 ];
 
 /// Tables whose local edits are recorded in the outbox and sent as patches.
@@ -137,6 +187,9 @@ pub fn sync_spec(table: &str) -> Option<SyncSpec> {
             ("bwd/Chloridanalyse/sync/", "bwd/Chloridanalyse/", CHLOR_SYNC_FIELDS),
         "bauwerksdiagnostik_druckfestigkeitspruefung" =>
             ("bwd/Druckfestigkeitspruefung/sync/", "bwd/Druckfestigkeitspruefung/", DRUCK_SYNC_FIELDS),
+        STELLE_TABLE =>
+            ("bwd/Untersuchungsstelle/sync/", "bwd/Untersuchungsstelle/", STELLE_SYNC_FIELDS),
+        MEDIA_TABLE => ("bwd/Media/sync/", "bwd/Media/", MEDIA_SYNC_FIELDS),
         _ => return None,
     };
     Some(SyncSpec { endpoint, create_endpoint, fields })
@@ -176,7 +229,9 @@ pub async fn prepare_for_save(
     );
     if creating && diagnostic {
         for key in ["bauwerk", "projekt", "untersuchungsstelle"] {
-            if !data.get(key).and_then(Value::as_i64).is_some_and(|v| v > 0) {
+            // A Stelle created offline has a temporary negative id.
+            let valid = |v: i64| v > 0 || (key == "untersuchungsstelle" && v < 0);
+            if !data.get(key).and_then(Value::as_i64).is_some_and(valid) {
                 return Err(format!("New diagnostic record requires {key}"));
             }
         }

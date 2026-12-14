@@ -30,7 +30,8 @@ export function useUntersuchungsstelleDetail(bauwerkId: Ref<number>, stelleId: R
     projekt.value = null;
     methods.value = [];
     error.value = '';
-    if (![bId, sId].every(id => Number.isSafeInteger(id) && id > 0)) {
+    // A Stelle created offline has a negative id until it is synchronized.
+    if (!Number.isSafeInteger(bId) || bId <= 0 || !Number.isSafeInteger(sId) || sId === 0) {
       error.value = 'Ungültige Bauwerk- oder Untersuchungsstellen-ID.';
       return;
     }

@@ -20,6 +20,7 @@ pub struct Model {
     pub abstand2: Option<f64>,
     pub bauwerk_id: i64,
     pub projekt_id: Option<i64>,
+    pub is_deleted: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

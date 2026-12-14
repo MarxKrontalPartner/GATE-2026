@@ -59,6 +59,8 @@
         <span>Keine Bilder vorhanden</span>
       </div>
       </div>
+      <SyncConflictNotice v-for="image in imageData" :key="image.id" table="bauwerksdiagnostik_media"
+        :record-id="image.id" :subject="image.name" :version="imageData" />
       <v-card-actions class="image-card-actions gate-image-card-actions">
         <v-btn class="gate-image-card-action" color="secondary" variant="tonal" :append-icon="mdiImage" :disabled="!props.enabled || imageData.length === 0"
           @click="showEditDialog = true">
@@ -92,6 +94,7 @@ import { mdiDownload, mdiImage, mdiImageOff, mdiStar } from "@mdi/js";
 import { RoundIconButton } from "@/components/buttons";
 import InfoLabel from "@/components/InfoLabel.vue";
 import EditImageDialog from "@/components/bwd/media/EditImageDialog.vue";
+import SyncConflictNotice from "@/components/bwd/SyncConflictNotice.vue";
 import AddImageDialog from "@/components/bwd/media/AddImageDialog.vue";
 import { apiConnector } from "@/utils/ApiConnector";
 import { downloadMediaOriginal } from "@/components/bwd/media/annotatedImageExport";
@@ -211,7 +214,7 @@ async function uploadImage(img: any) {
             "media_type": "image",
             "bauwerk": currentUntersuchung.value.bauwerk,
             "local_id": nextLocalId,
-
+            "link_field": "bilder",
         }
   const resp = await apiConnector.uploadMedia("bwd", data);
   if (resp) {

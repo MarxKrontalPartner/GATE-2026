@@ -48,7 +48,7 @@ const router = createRouter({
           components: { default: () => import('@/views/bwd/UntersuchungsstellenView.vue'), sidedrawer: SideDrawerBwd }
         },
         {
-          path: 'Untersuchungsstelle/:stelleId(\\d+)',
+          path: 'Untersuchungsstelle/:stelleId(-?\\d+)',
           name: 'UntersuchungsstelleDetail',
           components: { default: () => import('@/views/bwd/UntersuchungsstelleDetailView.vue'), sidedrawer: SideDrawerBwd }
         },

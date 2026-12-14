@@ -185,7 +185,7 @@ function cancelEditing() {
 function goBack() {
   const bauwerkId = Number(route.params.bauwerkId);
   const stelleId = Number(currentUntersuchung.value.untersuchungsstelle);
-  if (Number.isSafeInteger(stelleId) && stelleId > 0 && Number.isSafeInteger(bauwerkId) && bauwerkId > 0) {
+  if (Number.isSafeInteger(stelleId) && stelleId !== 0 && Number.isSafeInteger(bauwerkId) && bauwerkId > 0) {
     void router.push({ name: 'UntersuchungsstelleDetail', params: { bauwerkId: String(bauwerkId), stelleId: String(stelleId) } });
   } else {
     void router.push({ name: 'BauwerkUebersicht', params: { bauwerkId: String(bauwerkId) } });

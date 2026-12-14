@@ -66,7 +66,7 @@ export function watchServer(intervalMs = 30_000): void {
 }
 
 /** Resources that can be changed without a server connection. */
-const OFFLINE_EDITABLE = ['rueckprallhammer', 'kernbohrung', 'rissbreitenmessung', 'chloridanalyse', 'druckfestigkeitspruefung'];
+const OFFLINE_EDITABLE = ['untersuchungsstelle', 'media', 'rueckprallhammer', 'kernbohrung', 'rissbreitenmessung', 'chloridanalyse', 'druckfestigkeitspruefung'];
 
 export function isOfflineEditable(resource: string): boolean {
   return OFFLINE_EDITABLE.includes(resource.trim().toLowerCase());
@@ -77,8 +77,9 @@ export class OfflineWriteError extends Error {
     super(
       `Keine Verbindung zum Server: ${resource} kann offline nicht ` +
       `${operation === 'delete' ? 'gelöscht' : operation === 'create' ? 'angelegt' : 'geändert'} werden. ` +
-      'Offline können nur Untersuchungen (Rückprallhammer, Kernbohrung, Rissbreitenmessung, ' +
-      'Chloridanalyse, Druckfestigkeitsprüfung) angelegt, bearbeitet und gelöscht werden.',
+      'Offline können nur Untersuchungsstellen, Untersuchungen (Rückprallhammer, Kernbohrung, ' +
+      'Rissbreitenmessung, Chloridanalyse, Druckfestigkeitsprüfung) sowie deren Fotos und Dateien ' +
+      'angelegt, bearbeitet und gelöscht werden.',
     );
     this.name = 'OfflineWriteError';
   }

@@ -34,6 +34,7 @@
         <v-chip size="large" variant="outlined">{{ methods.length }} Verfahren</v-chip>
         <v-chip size="large" color="success" variant="tonal">{{ completed }} erledigt</v-chip>
       </div>
+      <SyncConflictNotice table="bauwerksdiagnostik_untersuchungsstelle" :record-id="stelle.id" :version="stelle" />
       <WorkspaceStelleFacts :stelle="stelle" :projekt="projekt" />
       <WorkspaceStelleMethods :stelle="stelle" :methods="methods" @created="onCreated" @open="openMethod" />
       <v-alert type="info" variant="tonal" class="gate-stelle-note">
@@ -53,6 +54,7 @@ import { useUntersuchungsstelleDetail, type StelleEdits } from '@/composables/bw
 import type { StelleMethod } from '@/composables/bwd/stelleMethods';
 import { getMethodRouteSlug } from '@/utils/UntersuchungsverfahrenRegistry';
 import { getErrorMessage } from '@/utils/errors';
+import SyncConflictNotice from '@/components/bwd/SyncConflictNotice.vue';
 import WorkspaceStelleFacts from '@/components/workspace/WorkspaceStelleFacts.vue';
 import WorkspaceStelleMethods from '@/components/workspace/WorkspaceStelleMethods.vue';
 import WorkspaceStelleEditDialog from '@/components/workspace/WorkspaceStelleEditDialog.vue';
