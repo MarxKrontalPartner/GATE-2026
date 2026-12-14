@@ -28,3 +28,46 @@
 .comparison-value:focus-visible { outline:3px solid rgb(var(--v-theme-primary)); outline-offset:3px; }
 .comparison-value:disabled { opacity:.65; }
 .comparison-tick { color:#17613a; font-weight:700; }
+.comparison-form-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  background: rgb(var(--v-theme-primary));
+  color: rgb(var(--v-theme-on-primary));
+  padding: 16px;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.comparison-form-header strong {
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.comparison-form-name {
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.comparison-form-header small {
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+
+/* Structured layer comparison; the entire value remains one choice. */
+.comparison-value .comparison-layer {
+  display: grid;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px 0;
+  border-top: 1px solid currentColor;
+  font-size: 1rem;
+  font-weight: 400;
+}
+.comparison-layer strong { font-size: 1.05rem; }
+.comparison-layer small { font-size: .85rem; font-weight: 400; }
+.comparison-value .comparison-layer > span { font-size: 1rem; font-weight: 600; }
+.comparison-value .comparison-layer-empty { font-size: 1rem; }

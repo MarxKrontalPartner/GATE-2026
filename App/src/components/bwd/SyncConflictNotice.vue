@@ -10,11 +10,43 @@
           <v-progress-linear :model-value="total ? 100 * (selectedCount + resolved.length) / total : 0" color="primary" height="8" rounded class="my-3" /></div>
           <v-btn color="primary" :loading="busy" :disabled="disabled || busy || loading || !!error || !conflicts.length || selectedCount !== conflicts.length" @click="submitAll">Konflikte lösen</v-btn>
         </div>
-        <div v-if="conflicts.length" class="comparison-columns"><strong>Offline-Formular (Lokal)</strong><strong>Server-Formular</strong></div>
+        <div v-if="conflicts.length" class="comparison-columns">
+  <div class="comparison-form-header">
+    <strong>Offline-Formular (Lokal)</strong>
+
+    <span v-if="formTitle" class="comparison-form-name">
+      {{ formTitle }}
+    </span>
+
+    <small>Lokaler Bearbeitungsstand</small>
+  </div>
+
+  <div class="comparison-form-header">
+    <strong>Server-Formular</strong>
+
+    <span v-if="formTitle" class="comparison-form-name">
+      {{ formTitle }}
+    </span>
+
+    <small>{{ serverVersionLabel }}</small>
+  </div>
+</div>
         <div v-for="item in conflicts" :key="item.conflictId" class="comparison-row">
           <div class="comparison-label"><strong>{{ fieldLabel(item.field) }}</strong><span :class="{ 'comparison-tick': selections[item.conflictId] }">{{ selections[item.conflictId] ? '✓ Ausgewählt' : '○ Offen' }}</span></div>
           <div class="comparison-columns" role="group" :aria-label="fieldLabel(item.field)">
-            <button v-for="side in sides" :key="side" type="button" class="comparison-value" :class="{ 'comparison-selected': selections[item.conflictId] === side }" :aria-pressed="selections[item.conflictId] === side" :disabled="busy || loading || disabled" @click="selections[item.conflictId] = side"><small>{{ side === 'local' ? 'Lokaler Wert' : 'Serverwert' }}</small><span>{{ formatValue(side === 'local' ? item.newValue : item.serverValue, item.field) }}</span></button>
+            <button v-for="side in sides" :key="side" type="button" class="comparison-value" :class="{ 'comparison-selected': selections[item.conflictId] === side }" :aria-pressed="selections[item.conflictId] === side" :disabled="busy || loading || disabled" @click="selections[item.conflictId] = side"><small>{{ side === 'local' ? 'Lokaler Wert' : 'Serverwert' }}</small><template v-if="item.field === 'schichtaufbau' && isLayerArray(side === 'local' ? item.newValue : item.serverValue)">
+              <span class="comparison-layer-empty" v-if="!layerRows(side === 'local' ? item.newValue : item.serverValue).length">Keine Schichten</span>
+              <span v-for="(layer, index) in layerRows(side === 'local' ? item.newValue : item.serverValue)" :key="index" class="comparison-layer">
+                <strong>Schicht {{ index + 1 }}</strong>
+                <small>Bezeichnung</small>
+                <span>{{ formatValue(layer.bezeichnung, '') }}</span>
+                <small>Beschreibung</small>
+                <span>{{ formatValue(layer.beschreibung, '') }}</span>
+                <small>Tiefe von – bis</small>
+                <span>{{ formatValue(layer.tiefe_von, '') }} – {{ formatValue(layer.tiefe_bis, '') }} mm</span>
+              </span>
+            </template>
+            <span v-else>{{ formatValue(side === 'local' ? item.newValue : item.serverValue, item.field) }}</span></button>
           </div>
         </div>
         <div v-for="item in resolved" :key="item.conflictId" class="conflict-done">✓ {{ fieldLabel(item.field) }} · Lokal gelöst</div>
@@ -57,7 +89,14 @@ import { isTauri } from '@tauri-apps/api/core';
 import { listConflicts, resolveConflict } from '@/services/syncService';
 import type { SyncConflict, ConflictChoice } from '@/services/syncService';
 import './SyncConflictNotice.styles.scss';
-const props = defineProps<{table: string; recordId: number | string | null | undefined; version?: unknown; disabled?: boolean; comparison?: boolean}>();
+const props = defineProps<{
+  table: string;
+  recordId: number | string | null | undefined;
+  version?: unknown;
+  disabled?: boolean;
+  comparison?: boolean;
+  formTitle?: string;
+}>();
 const emit = defineEmits<{(e: 'field-status', fields: Record<string, { number: number; resolved: boolean }>): void; (e: 'state', fields: string[], blocked: boolean): void; (e: 'resolved', id: number): void}>();
 const conflicts = ref<SyncConflict[]>([]);
 const resolved = ref<SyncConflict[]>([]);
@@ -73,6 +112,17 @@ const selectedCount = computed(() => conflicts.value.filter(c => selections.valu
 const error = ref('');
 const active = computed(() => conflicts.value.find(c => c.conflictId === activeId.value));
 const total = computed(() => conflicts.value.length + resolved.value.length);
+const serverVersionLabel = computed(() => {
+  const versions = [...new Set(
+    conflicts.value.map(item => item.serverVersion)
+  )];
+
+  if (versions.length === 1 && versions[0] != null) {
+    return `Serverversion: ${versions[0]}`;
+  }
+
+  return 'Serverversion: Nicht eindeutig verfügbar';
+});
 let request = 0;
 let context = '';
 const FIELD_LABELS: Record<string, string> = {
@@ -102,6 +152,17 @@ const FIELD_LABELS: Record<string, string> = {
 const fieldLabel = (field: string) => FIELD_LABELS[field] ?? field;
 
 const units: Record<string, string> = { lufttemperatur: "°C", luftfeuchte: "%", durchmesser: "mm", bohrlaenge: "mm", neigungswinkel: "°" };
+// Display only: retain the original conflict values for resolution.
+type LayerRow = Record<string, unknown>;
+function isLayerArray(value: unknown): value is LayerRow[] {
+  return Array.isArray(value) && value.every(row =>
+    row !== null && typeof row === 'object' && !Array.isArray(row) &&
+    ['bezeichnung', 'beschreibung', 'tiefe_von', 'tiefe_bis'].every(key => key in row)
+  );
+}
+function layerRows(value: unknown): LayerRow[] {
+  return isLayerArray(value) ? value : [];
+}
 function formatValue(value: unknown, field: string): string {
   if (value === null || value === undefined || value === '') return '–';
   if (typeof value === 'boolean') return value ? 'Ja' : 'Nein';

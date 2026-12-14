@@ -26,9 +26,17 @@
 
     <v-alert v-if="conflictFields.length" type="warning" variant="tonal" class="mb-4">{{ conflictFields.length === 1 ? '1 offener Konflikt' : `${conflictFields.length} offene Konflikte` }}. Bitte wählen Sie für jedes Feld den gewünschten Wert.</v-alert>
     <div class="conflict-layout">
-          <SyncConflictNotice comparison table="bauwerksdiagnostik_kernbohrung" :record-id="currentUntersuchung.id"
-        :version="currentUntersuchung" :disabled="editing || saving || creatingCore || refreshingConflict"
-        @field-status="conflictStatus = $event" @state="onConflictState" @resolved="refreshResolvedRecord" />
+          <SyncConflictNotice
+  comparison
+  form-title="Kernbohrung"
+  table="bauwerksdiagnostik_kernbohrung"
+  :record-id="currentUntersuchung.id"
+  :version="currentUntersuchung"
+  :disabled="editing || saving || creatingCore || refreshingConflict"
+  @field-status="conflictStatus = $event"
+  @state="onConflictState"
+  @resolved="refreshResolvedRecord"
+/>
     <div v-show="!conflictFields.length || editing" class="gate-kernbohrung-page__sections">
       <div :class="{ 'conflict-section--marked': conflictFields.some(f => ['datum', 'zeit', 'bemerkung', 'lufttemperatur', 'luftfeuchte', 'abgeschlossen', 'projekt', 'bauwerk', 'untersuchungsstelle'].includes(f)) }">
 <InvestigationBasicsFields :conflict-status="conflictStatus" :draft="draft" :editing="editing" :people="people"

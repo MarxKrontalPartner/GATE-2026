@@ -39,7 +39,9 @@
       Bitte wählen Sie für jedes Konfliktfeld den gewünschten Wert.
     </v-alert>
     <div class="gate-chloridanalyse-page__comparison">
-      <SyncConflictNotice comparison table="bauwerksdiagnostik_chloridanalyse"
+      <SyncConflictNotice comparison
+  form-title="Chloridanalyse"
+  table="bauwerksdiagnostik_chloridanalyse"
         :record-id="currentUntersuchung.id" :version="currentUntersuchung"
         :disabled="editing || saving || creatingProbe || uploadingReport || deleting || refreshingConflict"
         @state="onConflictState" @resolved="refreshResolvedRecord" />
