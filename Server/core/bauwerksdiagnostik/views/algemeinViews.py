@@ -2,15 +2,18 @@
 
 import mimetypes
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
 from core.assetverwaltung.views.base_viewset import BaseViewSet
 from core.bauwerksdiagnostik.models.algemein import Material, Media
+from core.bauwerksdiagnostik.models.projektspezifisch import Untersuchungsstelle
 from core.bauwerksdiagnostik.serializer.algemeinSerializer import (
     DocumentMediaSerializer,
     ImageMediaSerializer,
@@ -18,6 +21,7 @@ from core.bauwerksdiagnostik.serializer.algemeinSerializer import (
     MediaSerializer,
     MessdateiMediaSerializer,
 )
+from core.bauwerksdiagnostik.views.untersuchungViews import _lookup_subclass
 
 
 class MaterialViewSet(BaseViewSet):
@@ -75,12 +79,23 @@ class MediaViewSet(BaseViewSet):
         return MediaSerializer
 
     def create(self, request, *args, **kwargs):
+        """
+        Optional ``link_field``: the M2M field (e.g. "bilder") of the record given
+        by model_name/model_pk that the new media is added to, in one transaction.
+        """
+        existing = self._find_by_client_uuid(request.data.get("client_uuid"))
+        if existing:
+            with transaction.atomic():
+                self._link_to_owner(existing)
+            instance = _concrete_media(existing)
+            return Response(self.get_serializer(instance).data, status=201)
+
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         try:
             with transaction.atomic():
-                serializer.save()
+                self._link_to_owner(serializer.save())
                 return Response(serializer.data, status=201)
         except IntegrityError as e:
             if "duplicate key" in str(e).lower():
@@ -89,6 +104,40 @@ class MediaViewSet(BaseViewSet):
                     status=409,
                 )
             raise
+
+    @staticmethod
+    def _find_by_client_uuid(client_uuid):
+        if not client_uuid:
+            return None
+        try:
+            return Media.objects.filter(client_uuid=client_uuid).first()
+        except DjangoValidationError:
+            return None  # not a UUID: the serializer reports it
+
+    def _link_to_owner(self, media):
+        field_name = self.request.data.get("link_field")
+        if not field_name:
+            return
+        owner_model = (
+            Untersuchungsstelle
+            if media.model_name.lower() == "untersuchungsstelle"
+            else _lookup_subclass(media.model_name)
+        )
+        link_fields = {
+            field.name
+            for field in (owner_model._meta.many_to_many if owner_model else [])
+            if field.related_model is Media
+        }
+        if field_name not in link_fields:
+            raise ValidationError(
+                {"link_field": f"'{field_name}' is no media field of '{media.model_name}'"}
+            )
+        owner = owner_model.objects.filter(pk=media.model_pk).first()
+        if owner is None:
+            raise ValidationError(
+                {"model_pk": f"{media.model_name} pk={media.model_pk} not found"}
+            )
+        getattr(owner, field_name).add(media.pk)
 
     def partial_update(self, request, pk=None, *args, **kwargs):
         media = get_object_or_404(Media, pk=pk)

@@ -56,7 +56,7 @@
       </v-card-text>
     </template>
     <template v-else>
-    <v-card-title class="conflict-panel-title">Konflikte lösen</v-card-title>
+    <v-card-title class="conflict-panel-title">Konflikte lösen{{ subject ? `: ${subject}` : '' }}</v-card-title>
     <v-card-text>
       <v-alert v-if="error" type="error" variant="tonal" class="mb-3">{{ error }}</v-alert>
       <v-alert v-if="disabled" type="info" variant="tonal" class="mb-3">Beenden Sie zuerst die Bearbeitung.</v-alert>
@@ -92,6 +92,9 @@ import './SyncConflictNotice.styles.scss';
 const props = defineProps<{
   table: string;
   recordId: number | string | null | undefined;
+  /** Name shown in the title when a page has several records, e.g. photos. */
+  subject?: string;
+  /** Changes whenever the form loads or saves the record, to reload the conflicts. */
   version?: unknown;
   disabled?: boolean;
   comparison?: boolean;
@@ -132,7 +135,13 @@ const FIELD_LABELS: Record<string, string> = {
   datum: 'Datum', zeit: 'Zeit', bemerkung: 'Bemerkung',
   lufttemperatur: 'Lufttemperatur', luftfeuchte: 'Luftfeuchte', abgeschlossen: 'Abgeschlossen',
   untersuchungsstelle: 'Untersuchungsstelle', projekt: 'Projekt', bauwerk: 'Bauwerk',
-  is_deleted: 'Gelöscht',
+  is_deleted: 'Gelöscht', titelBild: 'Titelbild',
+  // Untersuchungsstelle
+  name: 'Name', lagenbezugHoehe: 'Lagebezug Höhe', hoehe: 'Höhe',
+  lagenbezugAbstand1: 'Lagebezug Abstand 1', abstand1: 'Abstand 1',
+  lagenbezugAbstand2: 'Lagebezug Abstand 2', abstand2: 'Abstand 2',
+  // Fotos und Dateien
+  beschreibung: 'Beschreibung', local_id: 'Reihenfolge',
   // Kernbohrung
   durchmesser: 'Durchmesser', bohrlaenge: 'Bohrlänge', neigungswinkel: 'Neigungswinkel',
   kuehlung: 'Kühlung', verschlussmaterial: 'Verschlussmaterial', bohrkern: 'Bohrkern',
@@ -147,7 +156,7 @@ const FIELD_LABELS: Record<string, string> = {
   grenzwertUeberschritten: 'Grenzwert überschritten',
   // Druckfestigkeitsprüfung
   pruefalter: 'Prüfalter', lagerung: 'Lagerung', bruchlast: 'Bruchlast',
-  druckfestigkeit: 'Druckfestigkeit', bruchbild: 'Bruchbild',
+  druckfestigkeit: 'Druckfestigkeit', bruchbild: 'Bruchbild', pruefbericht: 'Prüfbericht',
 };
 const fieldLabel = (field: string) => FIELD_LABELS[field] ?? field;
 

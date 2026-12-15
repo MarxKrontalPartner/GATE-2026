@@ -113,12 +113,12 @@ pub async fn snapshot(db: &DatabaseConnection) -> Result<DashboardSnapshot, Stri
     let last_server_check = meta::Entity::find_by_id("last_server_check".to_string())
         .one(db).await.map_err(|e| e.to_string())?.map(|item| item.value);
     // Per synced form table: Bauwerke with offline changes not yet sent
-    // (client_sync_changes), records created offline (status "new"), or open
+    // (client_sync_changes), records created or deleted offline (status "new"/"deleted"), or open
     // conflicts from the last sync.
     let mut offline_changed: HashSet<i64> = HashSet::new();
     let mut sync_conflicts: HashSet<i64> = HashSet::new();
     let local_tables = crate::services::domain_service::SYNCED_TABLES.iter().copied()
-        .chain([crate::services::domain_service::STELLE_TABLE, crate::services::domain_service::BOHRKERN_TABLE, crate::services::domain_service::PROBE_TABLE, crate::services::domain_service::MEDIA_TABLE]);
+        .chain([crate::services::domain_service::BOHRKERN_TABLE, crate::services::domain_service::PROBE_TABLE]);
     for table in local_tables {
         let mut changed: HashSet<String> = changes::Entity::find()
             .filter(changes::Column::TableName.eq(table))
@@ -126,7 +126,7 @@ pub async fn snapshot(db: &DatabaseConnection) -> Result<DashboardSnapshot, Stri
             .into_iter().map(|row| row.row_pk).collect();
         changed.extend(record_state::Entity::find()
             .filter(record_state::Column::EntityTable.eq(table))
-            .filter(record_state::Column::SyncStatus.eq("new"))
+            .filter(record_state::Column::SyncStatus.is_in(["new", "deleted"]))
             .all(db).await.map_err(|e| e.to_string())?
             .into_iter().map(|row| row.local_pk));
         let conflicting: HashSet<String> = conflicts::Entity::find()
@@ -499,8 +499,15 @@ mod tests {
             assert!(child["id"].as_i64().unwrap() < 0);
             assert_eq!(child["untersuchungsstelle"], json!(local_id));
             assert_eq!(snapshot(&db).await.unwrap().bauwerke[0].sync_status, "unsynced");
-            // Transport endpoints and dependency remapping belong to the separate sync task.
-            assert!(domain_service::sync_spec(point.table).is_none());
+            // Untersuchungsstelle now has a transport contract after the sync integration.
+            let transport = domain_service::sync_spec(point.table).expect("Stelle sync must be supported");
+            assert_eq!(transport.endpoint, "bwd/Untersuchungsstelle/sync/");
+            assert_eq!(transport.create_endpoint, "bwd/Untersuchungsstelle/");
+            assert!(transport.fields.contains(&"bemerkung"));
+            let pending = crate::repositories::sync_repository::take_pending_for(&db, point.table, Some(42)).await.unwrap();
+            assert_eq!(pending, vec![json!({"id":42, "patch":[
+                {"field":"bemerkung", "base":"", "new":"offline bearbeitet"}
+            ]})]);
         });
     }
 }

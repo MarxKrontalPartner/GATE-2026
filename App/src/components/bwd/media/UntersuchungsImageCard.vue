@@ -61,6 +61,8 @@
       </div>
       </div>
       <v-alert v-if="mediaError" type="error" variant="tonal" class="ma-2">{{ mediaError }}</v-alert>
+      <SyncConflictNotice v-for="image in imageData" :key="image.id" table="bauwerksdiagnostik_media"
+        :record-id="image.id" :subject="image.name" :version="imageData" :disabled="mediaSaving" />
       <v-card-actions class="image-card-actions gate-image-card-actions">
         <v-btn class="gate-image-card-action" color="secondary" variant="tonal" :append-icon="mdiImage" :disabled="!props.enabled || mediaSaving || imageData.length === 0"
           @click="showEditDialog = true">
@@ -99,6 +101,7 @@ import { mdiDownload, mdiImage, mdiImageOff, mdiStar } from "@mdi/js";
 import { RoundIconButton } from "@/components/buttons";
 import InfoLabel from "@/components/InfoLabel.vue";
 import EditImageDialog from "@/components/bwd/media/EditImageDialog.vue";
+import SyncConflictNotice from "@/components/bwd/SyncConflictNotice.vue";
 import AddImageDialog from "@/components/bwd/media/AddImageDialog.vue";
 import { apiConnector } from "@/utils/ApiConnector";
 import { downloadMediaOriginal } from "@/components/bwd/media/annotatedImageExport";
@@ -234,7 +237,7 @@ async function uploadImage(img: any) {
             "media_type": "image",
             "bauwerk": currentUntersuchung.value.bauwerk,
             "local_id": nextLocalId,
-
+            "link_field": "bilder",
         }
   if (isTargetForm(currentUntersuchung.value.type)) {
     if (!props.enabled || mediaSaving.value) return false;

@@ -151,6 +151,15 @@ class BaseViewSet(viewsets.ModelViewSet):
         return self.update_list(request, *args, **kwargs)
 
 
+    @staticmethod
+    def _is_missing_media(instance, field_name, pk):
+        field = instance._meta.get_field(field_name)
+        return (
+            field.many_to_one
+            and field.related_model._meta.model_name == "media"
+            and not field.related_model.objects.filter(pk=pk).exists()
+        )
+
     def _check_patch(self, instance, patch):
         server_data = self.get_serializer(instance).data
 
@@ -158,6 +167,11 @@ class BaseViewSet(viewsets.ModelViewSet):
         for op in patch:
             field, base, new = op["field"], op.get("base"), op["new"]
             current = server_data[field]
+
+            # A photo picked offline may have been deleted on the server meanwhile.
+            # The link is dropped; it must not block the other fields.
+            if new is not None and self._is_missing_media(instance, field, new):
+                continue
 
             if current == base:
                 changes[field] = new
@@ -191,10 +205,8 @@ class BaseViewSet(viewsets.ModelViewSet):
                     }
                 )
             elif changes:
-                # The list update has no perform_update, so the version is sent along
-                update_data.append(
-                    {"id": instance.pk, **changes, "version": instance.version + 1}
-                )
+                # perform_update increments the version
+                update_data.append({"id": instance.pk, **changes})
 
         return update_data, conflict_details
 
@@ -234,16 +246,13 @@ class BaseViewSet(viewsets.ModelViewSet):
 
             update_data, conflict_details = self._build_update_list(submits, instances)
 
+            # Each object goes through partial_update (it reads the id from kwargs),
+            # so this works with every serializer, not only list-capable ones.
             saved = []
-            if len(update_data) == 1:
-                # One object goes through partial_update, it reads the id from kwargs
-                request._full_data = update_data[0]
-                self.kwargs[self.lookup_field] = update_data[0]["id"]
-                saved = [viewsets.ModelViewSet.partial_update(self, request).data]
-            elif update_data:
-                # Multiple objects go through partial_update_list
-                request._full_data = update_data
-                saved = BaseViewSet.partial_update_list(self, request).data
+            for update in update_data:
+                request._full_data = update
+                self.kwargs[self.lookup_field] = update["id"]
+                saved.append(viewsets.ModelViewSet.partial_update(self, request).data)
 
             return Response(
                 {

@@ -294,7 +294,6 @@ watch(() => selectedProbe.value?.bohrkern, async value => {
 
 function startEditing() {
   if (!localMode() || conflictBlocked.value || refreshingConflict.value) return;
-  if (conflictBlocked.value || refreshingConflict.value) return;
   void refreshPeople();
   draft.value = toChloridanalyseDraft(currentUntersuchung.value);
   reports.value = [...draft.value.pruefberichte];

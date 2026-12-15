@@ -54,6 +54,7 @@ class Rueckprallhammer(VorOrtUntersuchung):
         "projekt",
         "bauwerk",
         "is_deleted",
+        "titelBild",
     ]
 
     def __str__(self):

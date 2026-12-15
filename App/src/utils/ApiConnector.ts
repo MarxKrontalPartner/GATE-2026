@@ -87,6 +87,11 @@ async function writeLocal(resource: string, operation: 'create' | 'update' | 'de
     return true;
   }
   if (!localMode()) return false;
+  if (resource.trim().toLowerCase() === "media") {
+    const temporary = Number(id) < 0 || Number((data as Record<string, unknown> | undefined)?.model_pk) < 0;
+    if (temporary && operation === "delete") throw new Error(LOCAL_FIRST_DELETE_MESSAGE);
+    if (temporary) return true;
+  }
   const diagnostic = isDiagnosticWrite(resource);
   const payload = data as Record<string, unknown> | undefined;
   const localParent = Number(payload?.untersuchungsstelle) < 0;
@@ -841,7 +846,7 @@ class ApiConnector {
   async uploadMedia(subpath: string, data: any, strictMirror = false): Promise<any> {
     if (isLocalFirstDiagnostic(String(data?.model_name ?? ''))) throw new Error('Diagnosedateien bitte über die lokale Dateiverknüpfung speichern.');
     // Legacy upload for other forms.
-    if (!strictMirror && await writeLocal('Media', 'create')) {
+    if (!strictMirror && await writeLocal('Media', 'create', undefined, data)) {
       if (!(data.datei instanceof Blob)) throw new Error('Please choose a file to save locally');
       return saveLocalMedia(data, data.datei);
     }
@@ -936,7 +941,7 @@ class ApiConnector {
   }
 
   async deleteMedia(id: number): Promise<boolean> {
-    if (await writeLocal('Media', 'delete')) { await deleteLocal('Media', id); return true; }
+    if (await writeLocal('Media', 'delete', id)) { await deleteLocal('Media', id); return true; }
     const response = await fetch(`${API_BASE_URL}/bwd/Media/${id}/`, {
       method: 'DELETE',
       headers: await this.makeHeaders(),
@@ -995,7 +1000,7 @@ class ApiConnector {
     mediaId: number,
     data: any,
   ): Promise<any> {
-    if (await writeLocal('Media', 'update')) return updateLocal('Media', mediaId, data);
+    if (await writeLocal('Media', 'update', mediaId, data)) return updateLocal('Media', mediaId, data);
     const response = await fetch(`${API_BASE_URL}/${app}/Media/${mediaId}/`, {
       method: this.PATCH,
       body: JSON.stringify(data),
@@ -1016,7 +1021,7 @@ class ApiConnector {
    */
   async uploadMediaWithStructureInfo(data: any): Promise<any> {
     if (isLocalFirstDiagnostic(String(data?.structure_type ?? ''))) throw new Error('Diagnosedateien bitte über die lokale Dateiverknüpfung speichern.');
-    if (await writeLocal('Media', 'create')) return saveLocalMedia({
+    if (await writeLocal('Media', 'create', undefined, { model_pk: Number(data.structure_id) })) return saveLocalMedia({
       name: data.name ?? (data.file as File)?.name ?? '',
       beschreibung: '', model_name: data.structure_type, model_pk: Number(data.structure_id),
       bauwerk: Number(data.bauwerk), media_type: data.media_type,
@@ -1051,7 +1056,7 @@ class ApiConnector {
    */
   async batchUploadMedia(data: any): Promise<any> {
     if (isLocalFirstDiagnostic(String(data?.structure_type ?? ''))) throw new Error('Diagnosedateien bitte über die lokale Dateiverknüpfung speichern.');
-    if (await writeLocal('Media', 'create')) return Promise.all((data.files ?? []).map((file: File) =>
+    if (await writeLocal('Media', 'create', undefined, { model_pk: Number(data.structure_id) })) return Promise.all((data.files ?? []).map((file: File) =>
       saveLocalMedia({ name: data.name ?? file.name, model_name: data.structure_type,
         model_pk: Number(data.structure_id), bauwerk: Number(data.bauwerk), media_type: data.media_type }, file)));
     const formData = new FormData();

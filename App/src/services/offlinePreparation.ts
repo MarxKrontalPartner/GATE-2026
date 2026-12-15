@@ -30,7 +30,9 @@ export async function prepareOfflineData(): Promise<{ records: number; files: nu
     stages.push({ resource, records: asRecords(await readJson(`assetverwaltung/${resource.toLowerCase()}/`), resource) });
   }
   for (const resource of ['Material', 'Bohrkern', 'Untersuchungsstelle', 'Probe', 'Media']) {
-    stages.push({ resource, records: asRecords(await readJson(`bwd/${resource}/`), resource) });
+    // Deleted investigations still refer to their deleted Untersuchungsstelle.
+    const query = resource === 'Untersuchungsstelle' ? '?include_deleted=1' : '';
+    stages.push({ resource, records: asRecords(await readJson(`bwd/${resource}/${query}`), resource) });
   }
   // The existing endpoint includes all five supported diagnostic types.
   const grouped = await readJson('bwd/Untersuchungsverfahren/?art=all&include_deleted=1');
@@ -68,7 +70,7 @@ export async function prepareOfflineData(): Promise<{ records: number; files: nu
 }
 
 /** Record fields that point at media rows. */
-const MEDIA_FIELDS = ['bilder', 'messprotokolle', 'pruefberichte', 'fotos', 'foto', 'media', 'titelBild'];
+const MEDIA_FIELDS = ['bilder', 'messprotokolle', 'pruefberichte', 'fotos', 'foto', 'media', 'titelBild', 'pruefbericht'];
 
 function ids(values: unknown): number[] {
   const list = Array.isArray(values) ? values : [values];
@@ -95,7 +97,7 @@ export async function downloadBauwerk(bauwerkId: number):
   const firmen = asRecords(await readJson('assetverwaltung/firma/'), 'Firma');
   const personen = asRecords(await readJson('assetverwaltung/person/'), 'Person');
   const material = asRecords(await readJson('bwd/Material/'), 'Material');
-  const stellen = asRecords(await readJson(`bwd/Untersuchungsstelle/?bauwerk_id=${bauwerkId}`), 'Untersuchungsstelle');
+  const stellen = asRecords(await readJson(`bwd/Untersuchungsstelle/?bauwerk_id=${bauwerkId}&include_deleted=1`), 'Untersuchungsstelle');
 
   const diagnostics: PlannedImport[] = [];
   const grouped = await readJson(`bwd/Untersuchungsverfahren/?art=all&bauwerk=${bauwerkId}&include_deleted=1`);
@@ -150,10 +152,8 @@ export async function downloadBauwerk(bauwerkId: number):
   await save('Projekt', projekte);
   await save('Bauwerk', [bauwerk]);
   await save('Material', material);
-  if (media.length) {
-    records += await importLocal('Media', media);
-    for (const file of files) await attachLocalMedia(file.id, file.blob);
-  }
+  await save('Media', media);
+  for (const file of files) await attachLocalMedia(file.id, file.blob);
   await save('Untersuchungsstelle', stellen);
   await save('Bohrkern', bohrkerne);
   await save('Probe', proben);

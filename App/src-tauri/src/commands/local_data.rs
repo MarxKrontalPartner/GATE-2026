@@ -35,13 +35,19 @@ pub async fn local_update(db: State<'_, ClientDb>, resource: String, id: i64, da
     repo::update(&db.0, spec, id, validated).await
 }
 #[tauri::command]
-pub async fn local_delete(db: State<'_, ClientDb>, resource: String, id: i64) -> Result<(),String> {
-    repo::delete(&db.0, domain_service::resource(&resource)?, id).await
+pub async fn local_delete(app: tauri::AppHandle, db: State<'_, ClientDb>, resource: String, id: i64) -> Result<(),String> {
+    let files = repo::delete(&db.0, domain_service::resource(&resource)?, id).await?;
+    media_service::remove_files(&app, &files);
+    Ok(())
 }
-/// Offline delete of a synchronized investigation (soft delete, sent with the next sync).
+/// Offline delete of a synchronized record, sent with the next sync.
 #[tauri::command]
-pub async fn local_soft_delete(db: State<'_, ClientDb>, resource: String, id: i64) -> Result<(),String> {
-    repo::soft_delete(&db.0, domain_service::resource(&resource)?, id).await
+pub async fn local_soft_delete(app: tauri::AppHandle, db: State<'_, ClientDb>, resource: String, id: i64) -> Result<(),String> {
+    let spec = domain_service::resource(&resource)?;
+    let files = if spec.table == domain_service::MEDIA_TABLE { repo::delete_media_offline(&db.0, id).await? }
+        else { repo::soft_delete(&db.0, spec, id).await? };
+    media_service::remove_files(&app, &files);
+    Ok(())
 }
 #[tauri::command]
 pub async fn local_import(db: State<'_, ClientDb>, resource: String, records: Vec<Value>) -> Result<usize,String> {

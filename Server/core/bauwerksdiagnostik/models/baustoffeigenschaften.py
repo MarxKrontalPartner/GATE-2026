@@ -112,7 +112,7 @@ class Druckfestigkeitspruefung(Laboruntersuchung):
     # Incremented on every successful submit of the sync endpoint
     version = models.PositiveIntegerField(default=1)
 
-    # Fields that may be changed via the sync endpoint (no M2M fields, no media)
+    # Fields that may be changed via the sync endpoint (no M2M fields)
     EDITABLE = UNTERSUCHUNG_EDITABLE + [
         "probe",
         "pruefalter",
@@ -120,6 +120,7 @@ class Druckfestigkeitspruefung(Laboruntersuchung):
         "bruchlast",
         "druckfestigkeit",
         "bruchbild",
+        "pruefbericht",
     ]
     pruefbericht = models.ForeignKey(
         Media,

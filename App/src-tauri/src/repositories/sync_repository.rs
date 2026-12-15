@@ -200,9 +200,9 @@ pub(crate) async fn is_offline_create<C: ConnectionTrait>(c: &C, table: &str, id
     Ok(get_state(c, table, id).await?.is_some_and(|s| s.sync_status == "new"))
 }
 
-/// Removes every sync trace of a record created offline that is deleted before
-/// it was sent: its pending create, record state, change rows and conflicts.
-pub(crate) async fn forget_offline_create<C: ConnectionTrait>(c: &C, table: &str, id: i64)
+/// Removes every sync trace of a record that is removed from the local database:
+/// its outbox rows, record state, change rows and conflicts.
+pub(crate) async fn forget_record<C: ConnectionTrait>(c: &C, table: &str, id: i64)
     -> Result<(), String> {
     let pk = id.to_string();
     outbox::Entity::delete_many()
@@ -231,11 +231,15 @@ pub(crate) async fn discard_pending<C: ConnectionTrait>(c: &C, table: &str, id: 
 /// "changes" = unsent offline changes, "conflict" = the last sync reported a conflict.
 pub(crate) async fn keep_local_reason<C: ConnectionTrait>(c: &C, table: &str, id: i64)
     -> Result<Option<&'static str>, String> {
+    if has_open_conflict(c, table, id).await? { return Ok(Some("conflict")); }
     if has_pending(c, table, &id.to_string()).await? {
         return Ok(Some("changes"));
     }
-    let conflict = get_state(c, table, id).await?.is_some_and(|s| s.sync_status == "conflict");
-    Ok(conflict.then_some("conflict"))
+    Ok(match get_state(c, table, id).await?.map(|s| s.sync_status).as_deref() {
+        Some("conflict") => Some("conflict"),
+        Some("deleted") => Some("changes"), // offline delete not sent yet
+        _ => None,
+    })
 }
 
 /// Builds the patch of a single local save. Only fields in `fields` are synced.
@@ -291,8 +295,7 @@ pub async fn record_update<C: ConnectionTrait>(c: &C, table: &str, id: i64, fiel
     if patch.is_empty() {
         return Ok(());
     }
-    let status = if has_open_conflict(c, table, id).await? { "conflict" }
-        else if has_pending(c, table, &pk).await? { "pending" } else { "synced" };
+    let status = open_status(c, table, id).await?;
     set_state(c, table, id, status, None, true).await
 }
 
@@ -324,6 +327,34 @@ async fn set_change<C: ConnectionTrait>(c: &C, table: &str, pk: &str, field: &st
         }
     }
     Ok(())
+}
+
+/// Media `media_id` was deleted locally: no unsent change of `field` may set it
+/// any more. When it is also gone `on_server`, the server emptied the field, so
+/// that is the new base.
+pub(crate) async fn forget_media_reference<C: ConnectionTrait>(c: &C, table: &str, field: &str,
+    media_id: i64, on_server: bool) -> Result<(), String> {
+    let media = Value::from(media_id);
+    let rows = changes::Entity::find()
+        .filter(changes::Column::TableName.eq(table))
+        .filter(changes::Column::ColumnName.eq(field))
+        .all(c).await.map_err(err)?;
+    for row in rows {
+        let keep = |value: &Value, drop: bool| if drop && same_value(value, &media) { Value::Null } else { value.clone() };
+        let (base, new) = (keep(&row.server_value, on_server), keep(&row.new_value, true));
+        if base == row.server_value && new == row.new_value { continue; }
+        set_change(c, table, &row.row_pk, field, &base, &new).await?;
+        let id: i64 = row.row_pk.parse().map_err(err)?;
+        let status = open_status(c, table, id).await?;
+        set_state(c, table, id, status, None, true).await?;
+    }
+    Ok(())
+}
+
+/// Status of a record known to the server, from its open conflicts and changes.
+async fn open_status<C: ConnectionTrait>(c: &C, table: &str, id: i64) -> Result<&'static str, String> {
+    Ok(if has_open_conflict(c, table, id).await? { "conflict" }
+        else if has_pending(c, table, &id.to_string()).await? { "pending" } else { "synced" })
 }
 
 /// Open conflicts of a record, one per field.
@@ -384,8 +415,7 @@ pub async fn resolve_conflict<C: ConnectionTrait>(c: &C, conflict_id: &str) -> R
         .and_then(|s| s.base_server_revision)
         .and_then(|v| v.parse::<i64>().ok());
     let new_version = conflict_version.filter(|v| known.is_none_or(|k| *v > k));
-    let status = if has_open_conflict(c, &table, id).await? { "conflict" }
-        else if has_pending(c, &table, &pk).await? { "pending" } else { "synced" };
+    let status = open_status(c, &table, id).await?;
     set_state(c, &table, id, status, new_version, false).await?;
     Ok(true)
 }
@@ -530,6 +560,11 @@ pub async fn resolve_conflict_checked(
     Ok(())
 }
 
+/// True when `field` refers to a record that so far only exists on this device.
+fn is_temporary_reference(field: &str, value: &Value) -> bool {
+    domain_service::SYNCED_REFERENCES.contains(&field) && value.as_i64().is_some_and(|id| id < 0)
+}
+
 /// Builds the request body `[{"id": 2, "patch": [{"field", "base", "new"}]}]`
 /// from all unsent changes. Fields keep the order of the sync field list.
 pub async fn take_pending<C: ConnectionTrait>(c: &C, table: &str) -> Result<Vec<Value>, String> {
@@ -545,6 +580,8 @@ pub async fn take_pending_for<C: ConnectionTrait>(c: &C, table: &str, only: Opti
     let position = |field: &str| order.iter().position(|f| *f == field).unwrap_or(usize::MAX);
     let mut groups: Vec<(i64, Vec<changes::Model>)> = Vec::new();
     for row in change_rows(c, table, only_pk.as_deref()).await? {
+        // Waits until the record it refers to was created on the server.
+        if is_temporary_reference(&row.column_name, &row.new_value) { continue; }
         let id: i64 = row.row_pk.parse().map_err(err)?;
         match groups.iter_mut().find(|(g, _)| *g == id) {
             Some((_, rows)) => rows.push(row),
@@ -712,8 +749,14 @@ pub async fn apply_response<C: ConnectionTrait>(c: &C, spec: DomainResource, sta
 // ------------------------------------------------- records created offline
 
 /// Fields not sent when creating a record: the local id (the server assigns
-/// its own), the server version and media links (files are not synced).
-const NOT_SENT_ON_CREATE: &[&str] = &["id", "version", "bilder", "messprotokolle", "titelBild"];
+/// its own), the server version and media. Media are uploaded after their record
+/// exists and are linked then; see also `MEDIA_FIELDS_AFTER_CREATE`.
+const NOT_SENT_ON_CREATE: &[&str] = &["id", "version", "bilder", "messprotokolle", "pruefberichte",
+    "media", "titelBild", "pruefbericht"];
+
+/// Single media fields of a record created offline: sent as a field change once
+/// the record and the media are on the server.
+const MEDIA_FIELDS_AFTER_CREATE: &[&str] = &["titelBild", "pruefbericht"];
 
 /// Called inside the transaction of `domain_repository::create` (offline):
 /// status "new" in client_record_state and a "create" row in client_sync_outbox.
@@ -760,29 +803,87 @@ async fn create_rows<C: ConnectionTrait>(c: &C, table: &str, statuses: &[&str])
 
 /// Records created offline, in creation order, as (local id, record without
 /// local id) for one bulk create. Marks their outbox rows "sending"; rows left
-/// "sending" by an interrupted sync are sent again.
+/// "sending" by an interrupted sync are sent again. Investigations whose
+/// Untersuchungsstelle is not on the server yet wait for the next sync.
 pub async fn take_creates(db: &DatabaseConnection, spec: DomainResource) -> Result<Vec<(i64, Value)>, String> {
-    let txn = db.begin().await.map_err(err)?;
-    let mut ids = Vec::new();
-    for row in create_rows(&txn, spec.table, &["pending", "sending"]).await? {
-        ids.push(row.local_pk.parse::<i64>().map_err(err)?);
-        let attempts = row.attempt_count + 1;
-        let mut active = row.into_active_model();
-        active.status = Set("sending".to_string());
-        active.attempt_count = Set(attempts);
-        active.last_attempt_at = Set(Some(now()));
-        active.update(&txn).await.map_err(err)?;
-    }
-    txn.commit().await.map_err(err)?;
     let mut creates = Vec::new();
-    for id in ids {
+    for row in create_rows(db, spec.table, &["pending", "sending"]).await? {
+        let id = row.local_pk.parse::<i64>().map_err(err)?;
         let mut record = crate::repositories::domain_repository::get(db, spec, id).await?;
+        if is_temporary_reference("untersuchungsstelle", &record["untersuchungsstelle"]) { continue; }
         if let Some(fields) = record.as_object_mut() {
             for field in NOT_SENT_ON_CREATE { fields.remove(*field); }
         }
+        mark_sending(db, row).await?;
         creates.push((id, record));
     }
     Ok(creates)
+}
+
+async fn mark_sending<C: ConnectionTrait>(c: &C, row: outbox::Model) -> Result<(), String> {
+    let attempts = row.attempt_count + 1;
+    let mut active = row.into_active_model();
+    active.status = Set("sending".to_string());
+    active.attempt_count = Set(attempts);
+    active.last_attempt_at = Set(Some(now()));
+    active.update(c).await.map_err(err)?;
+    Ok(())
+}
+
+/// Photos and files added offline whose record is on the server. Each one is
+/// uploaded on its own: `clientUuid` lets the server recognize a repeated upload,
+/// `linkField` is the field of the record (e.g. "bilder") it belongs to.
+/// The answers are stored with `apply_creates`.
+pub async fn take_uploads(db: &DatabaseConnection) -> Result<Vec<Value>, String> {
+    use crate::repositories::domain_repository as repo;
+    let spec = domain_service::resource("Media")?;
+    let mut uploads = Vec::new();
+    for row in create_rows(db, spec.table, &["pending", "sending"]).await? {
+        let id = row.local_pk.parse::<i64>().map_err(err)?;
+        let record = repo::get(db, spec, id).await?;
+        let owner_id = record["model_pk"].as_i64().ok_or("Media without record")?;
+        if owner_id < 0 { continue; }
+        let link_field = match domain_service::resource(record["model_name"].as_str().unwrap_or_default()) {
+            Ok(owner) => repo::media_link_field(db, owner, owner_id, id).await?,
+            Err(_) => None,
+        };
+        let client_uuid = get_state(db, spec.table, id).await?.map(|s| s.client_uuid);
+        mark_sending(db, row).await?;
+        uploads.push(json!({ "localId": id, "clientUuid": client_uuid, "linkField": link_field, "record": record }));
+    }
+    Ok(uploads)
+}
+
+/// Offline delete of a record without soft delete on the server (media): status
+/// "deleted" and a "delete" row in the outbox. Both go away with the local row
+/// once the server deleted it (`forget_record`).
+pub(crate) async fn record_delete<C: ConnectionTrait>(c: &C, table: &str, id: i64) -> Result<(), String> {
+    set_state(c, table, id, "deleted", None, true).await?;
+    outbox::ActiveModel {
+        operation_id: Set(Uuid::new_v4().to_string()),
+        entity_table: Set(table.to_string()),
+        local_pk: Set(id.to_string()),
+        operation: Set("delete".to_string()),
+        base_server_revision: Set(None),
+        payload_json: Set(None),
+        status: Set("pending".to_string()),
+        attempt_count: Set(0),
+        last_error: Set(None),
+        created_at: Set(now()),
+        last_attempt_at: Set(None),
+        acknowledged_at: Set(None),
+    }.insert(c).await.map_err(err)?;
+    Ok(())
+}
+
+/// Ids of the records to delete on the server.
+pub async fn pending_deletes<C: ConnectionTrait>(c: &C, table: &str) -> Result<Vec<i64>, String> {
+    outbox::Entity::find()
+        .filter(outbox::Column::EntityTable.eq(table))
+        .filter(outbox::Column::Operation.eq("delete"))
+        .order_by_asc(outbox::Column::CreatedAt)
+        .all(c).await.map_err(err)?
+        .iter().map(|row| row.local_pk.parse().map_err(err)).collect()
 }
 
 /// Stores the answer to the bulk create. `status` "OK": `created` are the
@@ -796,12 +897,27 @@ pub async fn apply_creates(db: &DatabaseConnection, spec: DomainResource, local_
     if status == "OK" && created.len() == local_ids.len() {
         for (local, row) in local_ids.iter().zip(created) {
             let server_id = row["id"].as_i64().ok_or("Created record without id")?;
-            crate::repositories::domain_repository::remap_id(&txn, spec, *local, server_id).await?;
-            crate::repositories::domain_repository::apply_server_row(&txn, spec, server_id, row).await?;
+            use crate::repositories::domain_repository as repo;
+            let mut server_row = row.clone();
+            let local_row = repo::find(&txn, spec, *local).await?;
+            // An upload whose answer got lost may have been downloaded meanwhile.
+            if spec.table == domain_service::MEDIA_TABLE && repo::find(&txn, spec, server_id).await?.is_some() {
+                repo::delete_record(&txn, spec, server_id).await?;
+            }
+            repo::remap_id(&txn, spec, *local, server_id).await?;
+            repo::remap_references(&txn, table, *local, server_id).await?;
+            for field in MEDIA_FIELDS_AFTER_CREATE {
+                let value = local_row.as_ref().map(|r| r[*field].clone()).unwrap_or(Value::Null);
+                if value.is_null() { continue; }
+                if let Some(fields) = server_row.as_object_mut() { fields.remove(*field); }
+                set_change(&txn, table, &server_id.to_string(), field, &Value::Null, &value).await?;
+            }
+            repo::apply_server_row(&txn, spec, server_id, &server_row).await?;
+            let status = open_status(&txn, table, server_id).await?;
             if let Some(model) = get_state(&txn, table, server_id).await? {
                 let mut active = model.into_active_model();
                 active.server_pk = Set(Some(server_id.to_string()));
-                active.sync_status = Set("synced".to_string());
+                active.sync_status = Set(status.to_string());
                 active.base_server_revision = Set(row["version"].as_i64().map(|v| v.to_string()));
                 active.updated_at = Set(now());
                 active.last_synced_at = Set(Some(now()));
@@ -817,7 +933,8 @@ pub async fn apply_creates(db: &DatabaseConnection, spec: DomainResource, local_
         }
     } else {
         let message = error.unwrap_or_else(|| "Create request failed".to_string());
-        for op in create_rows(&txn, table, &["sending"]).await? {
+        for op in create_rows(&txn, table, &["sending"]).await?.into_iter()
+            .filter(|op| local_ids.iter().any(|id| op.local_pk == id.to_string())) {
             let mut active = op.into_active_model();
             active.status = Set("pending".to_string());
             active.last_error = Set(Some(message.clone()));
@@ -1422,9 +1539,15 @@ mod tests {
             apply_response(&db, spec(), "CONFLICT", &conflict, &again).await.unwrap();
             assert_eq!(list_open(&db).await.unwrap().len(), 1);
             assert_eq!(rows(&db).await.len(), 2);
-            // Downloads do not overwrite the record.
+            // Downloads do not overwrite the record. An open conflict takes priority over pending changes.
             let result = repo::mirror(&db, spec(), vec![server_row("server", 7)], false).await.unwrap();
-            assert_eq!(result.skipped, vec![json!({"id": 5, "reason": "changes"})]);
+            assert_eq!(result.written, 0);
+            assert_eq!(result.skipped, vec![json!({"id": 5, "reason": "conflict"})]);
+            let local = repo::get(&db, spec(), 5).await.unwrap();
+            assert_eq!(local["hammertyp"], json!("pendel"));
+            assert_eq!(local["abgeschlossen"], json!(true));
+            assert_eq!(list_open(&db).await.unwrap().len(), 1);
+            assert_eq!(rows(&db).await.len(), 2);
         });
     }
 
@@ -1609,6 +1732,274 @@ mod tests {
             assert!(get_state(&db, TABLE, temp).await.unwrap().is_none());
             assert!(take_creates(&db, spec()).await.unwrap().is_empty());
             assert!(take_pending(&db, TABLE).await.unwrap().is_empty());
+        });
+    }
+
+    // ------------------------------------------- Untersuchungsstelle and media
+
+    const STELLE: &str = domain_service::STELLE_TABLE;
+    const MEDIA: &str = domain_service::MEDIA_TABLE;
+
+    fn stelle_spec() -> DomainResource { domain_service::resource("Untersuchungsstelle").unwrap() }
+    fn media_spec() -> DomainResource { domain_service::resource("Media").unwrap() }
+
+    /// Id of the Bauwerk all test records belong to.
+    async fn any_bauwerk(db: &DatabaseConnection) -> i64 {
+        let bauwerk = domain_service::resource("Bauwerk").unwrap();
+        if let Some(row) = repo::list(db, bauwerk, Default::default()).await.unwrap().first() {
+            return row["id"].as_i64().unwrap();
+        }
+        repo::create(db, bauwerk, json!({"name": "Brücke"})).await.unwrap()["id"].as_i64().unwrap()
+    }
+
+    async fn create_stelle(db: &DatabaseConnection, name: &str) -> i64 {
+        let bauwerk = any_bauwerk(db).await;
+        repo::create(db, stelle_spec(), json!({"name": name, "bauwerk": bauwerk})).await.unwrap()["id"].as_i64().unwrap()
+    }
+
+    async fn create_form(db: &DatabaseConnection, stelle: i64) -> i64 {
+        repo::create(db, spec(), json!({"datum": "2026-11-22", "hammertyp": "N",
+            "schlagrichtung": "horizontal", "sort_order": 1, "untersuchungsstelle": stelle}))
+            .await.unwrap()["id"].as_i64().unwrap()
+    }
+
+    /// A photo added to the `bilder` of a Rückprallhammer record.
+    async fn add_photo(db: &DatabaseConnection, form: i64, name: &str) -> i64 {
+        repo::create_media(db, json!({"name": name, "datei": format!("local-media/{name}.jpg"),
+            "model_name": "Rueckprallhammer", "model_pk": form, "media_type": "image",
+            "link_field": "bilder"})).await.unwrap()["id"].as_i64().unwrap()
+    }
+
+    /// Server data: Stelle 7, record 5 at it with photo 30 as title picture.
+    async fn seed_server(db: &DatabaseConnection) {
+        seed(db).await;
+        let bauwerk = any_bauwerk(db).await;
+        repo::mirror(db, stelle_spec(), vec![json!({"id": 7, "version": 2, "name": "Pfeiler 1",
+            "bemerkung": "", "bauwerk": bauwerk,
+            "is_deleted": false})], false).await.unwrap();
+        repo::mirror(db, media_spec(), vec![json!({"id": 30, "version": 1, "name": "Foto",
+            "beschreibung": "", "hochgeladen_von": "", "hochgeladen_am": "2026-11-22T10:00:00Z",
+            "zuletzt_geaendert_am": "2026-11-22T10:00:00Z", "datei": "/media/foto.jpg", "model_name": "Rueckprallhammer", "model_pk": 5,
+            "media_type": "image"})], false).await.unwrap();
+        let mut row = server_row("Messstelle 1", 3);
+        row["bilder"] = json!([30]);
+        row["titelBild"] = json!(30);
+        row["untersuchungsstelle"] = json!(7);
+        repo::mirror(db, spec(), vec![row], false).await.unwrap();
+        assert_eq!(repo::get(db, spec(), 5).await.unwrap()["bilder"], json!([30]));
+    }
+
+    async fn status_of(db: &DatabaseConnection, table: &str, id: i64) -> Option<String> {
+        get_state(db, table, id).await.unwrap().map(|s| s.sync_status)
+    }
+
+    #[test]
+    fn everything_created_offline_reaches_the_server_in_order() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            let stelle = create_stelle(&db, "Pfeiler 1").await;
+            let form = create_form(&db, stelle).await;
+            let photo = add_photo(&db, form, "a").await;
+            repo::update(&db, spec(), form, json!({"titelBild": photo})).await.unwrap();
+
+            // The form waits for its Stelle, the photo for its form.
+            assert!(take_creates(&db, spec()).await.unwrap().is_empty());
+            assert!(take_uploads(&db).await.unwrap().is_empty());
+
+            let sent = take_creates(&db, stelle_spec()).await.unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].1.get("media").is_none());
+            apply_creates(&db, stelle_spec(), &[stelle], "OK",
+                &[json!({"id": 70, "version": 1, "name": "Pfeiler 1"})], None).await.unwrap();
+            assert_eq!(status_of(&db, STELLE, 70).await.as_deref(), Some("synced"));
+
+            let sent = take_creates(&db, spec()).await.unwrap();
+            assert_eq!(sent[0].1["untersuchungsstelle"], json!(70));
+            assert!(sent[0].1.get("titelBild").is_none() && sent[0].1.get("bilder").is_none());
+            apply_creates(&db, spec(), &[form], "OK", &[json!({"id": 50, "version": 1,
+                "datum": "2026-11-22", "hammertyp": "N", "schlagrichtung": "horizontal", "sort_order": 1,
+                "untersuchungsstelle": 70, "titelBild": null, "bilder": []})], None).await.unwrap();
+            // The title picture is not uploaded yet: kept locally, not sent.
+            assert_eq!(repo::get(&db, spec(), 50).await.unwrap()["titelBild"], json!(photo));
+            assert_eq!(status_of(&db, TABLE, 50).await.as_deref(), Some("pending"));
+            assert!(take_pending(&db, TABLE).await.unwrap().is_empty());
+
+            let uploads = take_uploads(&db).await.unwrap();
+            assert_eq!(uploads.len(), 1);
+            assert_eq!(uploads[0]["linkField"], json!("bilder"));
+            assert_eq!(uploads[0]["record"]["model_pk"], json!(50));
+            assert!(uploads[0]["clientUuid"].is_string());
+            apply_creates(&db, media_spec(), &[photo], "OK", &[json!({"id": 300, "version": 1,
+                "name": "a", "datei": "/media/a.jpg", "media_type": "image",
+                "model_name": "Rueckprallhammer", "model_pk": 50})], None).await.unwrap();
+
+            let media = repo::get(&db, media_spec(), 300).await.unwrap();
+            assert_eq!(media["datei"], json!("local-media/a.jpg"));
+            let row = repo::get(&db, spec(), 50).await.unwrap();
+            assert_eq!((&row["bilder"], &row["titelBild"]), (&json!([300]), &json!(300)));
+            assert_eq!(take_pending(&db, TABLE).await.unwrap(), vec![json!({"id": 50, "patch": [
+                {"field": "titelBild", "base": null, "new": 300}]})]);
+            assert!(take_uploads(&db).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn failed_upload_is_repeated_with_the_same_uuid_and_others_stay_untouched() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed_server(&db).await;
+            let (a, b) = (add_photo(&db, 5, "a").await, add_photo(&db, 5, "b").await);
+            let first = take_uploads(&db).await.unwrap();
+            assert_eq!(first.len(), 2);
+            apply_creates(&db, media_spec(), &[a], "FAILED", &[], Some("HTTP 500".into())).await.unwrap();
+            apply_creates(&db, media_spec(), &[b], "OK",
+                &[json!({"id": 31, "version": 1, "name": "b"})], None).await.unwrap();
+            let again = take_uploads(&db).await.unwrap();
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0]["clientUuid"], first[0]["clientUuid"]);
+            // A download of the form keeps the photo that is not uploaded yet.
+            let mut row = server_row("vom Server", 4);
+            row["bilder"] = json!([30, 31]);
+            repo::mirror(&db, spec(), vec![row], false).await.unwrap();
+            let mut ids: Vec<i64> = repo::get(&db, spec(), 5).await.unwrap()["bilder"].as_array().unwrap()
+                .iter().filter_map(Value::as_i64).collect();
+            ids.sort();
+            assert_eq!(ids, vec![a, 30, 31]);
+        });
+    }
+
+    #[test]
+    fn upload_finished_on_the_server_and_downloaded_before_the_retry_is_stored_once() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed_server(&db).await;
+            let a = add_photo(&db, 5, "a").await;
+            take_uploads(&db).await.unwrap();
+            let row = json!({"id": 31, "version": 1, "name": "a", "datei": "/media/a.jpg",
+                "beschreibung": "", "hochgeladen_von": "", "hochgeladen_am": "2026-11-22T10:00:00Z",
+                "zuletzt_geaendert_am": "2026-11-22T10:00:00Z", "model_name": "Rueckprallhammer",
+                "model_pk": 5, "media_type": "image"});
+            repo::mirror(&db, media_spec(), vec![row.clone()], false).await.unwrap();
+            apply_creates(&db, media_spec(), &[a], "OK", &[row], None).await.unwrap();
+            assert_eq!(repo::get(&db, media_spec(), 31).await.unwrap()["datei"], json!("local-media/a.jpg"));
+            assert_eq!(repo::list(&db, media_spec(), Default::default()).await.unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn stelle_and_media_edits_are_sent_as_patches() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed_server(&db).await;
+            repo::update(&db, stelle_spec(), 7, json!({"name": "Pfeiler 2"})).await.unwrap();
+            repo::update(&db, media_spec(), 30, json!({"beschreibung": "Riss"})).await.unwrap();
+            assert_eq!(take_pending(&db, STELLE).await.unwrap(), vec![json!({"id": 7, "patch": [
+                {"field": "name", "base": "Pfeiler 1", "new": "Pfeiler 2"}]})]);
+            let patch = take_pending(&db, MEDIA).await.unwrap();
+            assert_eq!(patch[0]["patch"][0]["field"], json!("beschreibung"));
+            // Downloads keep both.
+            let result = repo::mirror(&db, stelle_spec(), vec![json!({"id": 7, "name": "X", "version": 3})], false).await.unwrap();
+            assert_eq!(result.skipped.len(), 1);
+            let result = repo::mirror(&db, media_spec(), vec![json!({"id": 30, "name": "X", "version": 3})], false).await.unwrap();
+            assert_eq!(result.skipped.len(), 1);
+        });
+    }
+
+    #[test]
+    fn media_deleted_offline_is_hidden_until_the_server_deleted_it() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed_server(&db).await;
+            assert!(repo::delete_media_offline(&db, 30).await.unwrap().is_empty());
+            let row = repo::get(&db, spec(), 5).await.unwrap();
+            assert_eq!((&row["bilder"], &row["titelBild"]), (&json!([]), &Value::Null));
+            assert!(repo::list(&db, media_spec(), Default::default()).await.unwrap().is_empty());
+            // The server clears the title picture itself when it deletes the photo.
+            assert!(rows(&db).await.is_empty());
+            assert_eq!(pending_deletes(&db, MEDIA).await.unwrap(), vec![30]);
+            // A download does not bring it back.
+            let result = repo::mirror(&db, media_spec(), vec![json!({"id": 30, "name": "Foto"})], false).await.unwrap();
+            assert_eq!(result.written, 0);
+            let mut server = server_row("Messstelle 1", 3);
+            server["bilder"] = json!([30]);
+            server["titelBild"] = json!(30);
+            repo::mirror(&db, spec(), vec![server], false).await.unwrap();
+            let row = repo::get(&db, spec(), 5).await.unwrap();
+            assert_eq!((&row["bilder"], &row["titelBild"]), (&json!([]), &Value::Null));
+            // After the server deleted it.
+            assert_eq!(repo::delete(&db, media_spec(), 30).await.unwrap(), vec!["/media/foto.jpg".to_string()]);
+            assert!(pending_deletes(&db, MEDIA).await.unwrap().is_empty());
+            assert_eq!(status_of(&db, MEDIA, 30).await, None);
+        });
+    }
+
+    #[test]
+    fn unsent_title_picture_change_to_a_deleted_photo_is_dropped() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed_server(&db).await;
+            let a = add_photo(&db, 5, "a").await;
+            edit(&db, json!({"titelBild": a})).await;
+            assert!(take_pending(&db, TABLE).await.unwrap().is_empty());
+            let files = repo::delete_media_offline(&db, a).await.unwrap();
+            assert_eq!(files, vec!["local-media/a.jpg".to_string()]);
+            assert_eq!(rows(&db).await, vec![("titelBild".into(), json!(30), Value::Null)]);
+            // Photo 30 goes too: nothing is left to change once the server deleted it.
+            repo::delete_media_offline(&db, 30).await.unwrap();
+            repo::delete(&db, media_spec(), 30).await.unwrap();
+            assert!(rows(&db).await.is_empty());
+            assert_eq!(record_state(&db).await.sync_status, "synced");
+            // Temporary ids are not used again.
+            assert_eq!(add_photo(&db, 5, "b").await, a - 1);
+        });
+    }
+
+    #[test]
+    fn stelle_deleted_offline_takes_its_investigations_along() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed_server(&db).await;
+            let new_form = create_form(&db, 7).await;
+            let photo = add_photo(&db, new_form, "a").await;
+            let files = repo::soft_delete(&db, stelle_spec(), 7).await.unwrap();
+            assert_eq!(files, vec!["local-media/a.jpg".to_string()]);
+            assert!(repo::list(&db, stelle_spec(), Default::default()).await.unwrap().is_empty());
+            assert!(repo::list(&db, spec(), Default::default()).await.unwrap().is_empty());
+            assert!(repo::get(&db, media_spec(), photo).await.is_err());
+            assert!(take_creates(&db, spec()).await.unwrap().is_empty());
+            let op = json!([{"field": "is_deleted", "base": false, "new": true}]);
+            assert_eq!(take_pending(&db, TABLE).await.unwrap(), vec![json!({"id": 5, "patch": op})]);
+            assert_eq!(take_pending(&db, STELLE).await.unwrap(), vec![json!({"id": 7, "patch": op})]);
+        });
+    }
+
+    #[test]
+    fn deleting_an_unsent_stelle_removes_everything_at_it() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed_server(&db).await;
+            let stelle = create_stelle(&db, "neu").await;
+            create_form(&db, stelle).await;
+            // Record 5 is on the server; it was moved to the new Stelle and deleted.
+            edit(&db, json!({"untersuchungsstelle": stelle})).await;
+            assert!(take_pending(&db, TABLE).await.unwrap().is_empty());
+            repo::soft_delete(&db, stelle_spec(), stelle).await.unwrap();
+            assert!(repo::get(&db, stelle_spec(), stelle).await.is_err());
+            assert!(take_creates(&db, stelle_spec()).await.unwrap().is_empty());
+            assert!(take_creates(&db, spec()).await.unwrap().is_empty());
+            assert_eq!(take_pending(&db, TABLE).await.unwrap(), vec![json!({"id": 5, "patch": [
+                {"field": "is_deleted", "base": false, "new": true}]})]);
+        });
+    }
+
+    #[test]
+    fn stelle_deleted_online_is_removed_with_its_investigations() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed_server(&db).await;
+            repo::delete(&db, stelle_spec(), 7).await.unwrap();
+            assert!(repo::get(&db, stelle_spec(), 7).await.is_err());
+            assert!(repo::get(&db, spec(), 5).await.is_err());
         });
     }
 }

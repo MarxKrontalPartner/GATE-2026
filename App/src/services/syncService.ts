@@ -1,18 +1,28 @@
 /**
- * Sends Rückprallhammer changes made offline to the server.
+ * Sends the changes made offline to the server: Untersuchungsstellen, the five
+ * investigation types and their photos/files.
  *
+ * Field changes:
  * 1. `sync_take_pending` (Rust) builds `[{id, patch}]` from the client_sync_changes table.
  * 2. PATCH it to the Django sync endpoint (200, 409 and 404 are expected answers).
  * 3. `sync_apply` (Rust) stores the answer: saved rows, conflicts, failures.
  *    Changes wait in the client_sync_changes table until they are saved on the server.
+ *
+ * Order of a run (`syncAll`): a record is created before the records that refer
+ * to its id (Stelle → investigations → photos), then field changes are sent, and
+ * photos are deleted last, when no field refers to them any more.
  */
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { API_BASE_URL } from '@/config/apiBase';
+import { deleteLocal, localMediaFile, type LocalRecord } from '@/repositories/localDomainRepository';
 import { markServerUnreachable } from '@/services/connectivity';
 
-export const SYNCED_RESOURCES = [
+/** The investigation types. */
+export const FORM_RESOURCES = [
   'Rueckprallhammer', 'Kernbohrung', 'Rissbreitenmessung', 'Chloridanalyse', 'Druckfestigkeitspruefung',
 ];
+
+export const SYNCED_RESOURCES = ['Untersuchungsstelle', ...FORM_RESOURCES, 'Media'];
 
 export interface SyncResult {
   resource: string;
@@ -72,21 +82,88 @@ async function syncCreates(resource: string, headers: Record<string, string>): P
   return localIds.length;
 }
 
-async function syncResourceInternal(resource: string, headers: Record<string, string> = {}): Promise<SyncResult> {
-  const result: SyncResult = { resource, created: 0, sent: 0, saved: 0, conflicts: 0, failed: false };
-  if (!isTauri()) return result;
-  // 1. Records created offline, so later changes refer to their server ids.
-  const created = await syncCreates(resource, headers);
-  if (created < 0) {
-    // Do not upload patches while offline-created parents may still have
-    // temporary IDs; let the next sync retry creation first.
-    result.failed = true;
-    return result;
+interface MediaUpload {
+  localId: number;
+  /** Lets the server recognize an upload whose answer got lost. */
+  clientUuid: string | null;
+  linkField: string | null;
+  record: LocalRecord;
+}
+
+/** Media fields sent with the file; the rest is set by the server. */
+const MEDIA_UPLOAD_FIELDS = ['name', 'beschreibung', 'local_id', 'model_name', 'model_pk', 'bauwerk'];
+
+async function uploadForm({ localId, clientUuid, linkField, record }: MediaUpload): Promise<FormData> {
+  const { blob, extension } = await localMediaFile(localId);
+  const form = new FormData();
+  for (const field of MEDIA_UPLOAD_FIELDS) {
+    const value = record[field];
+    if (value !== null && value !== undefined && value !== '') form.append(field, String(value));
   }
-  result.created = created;
-  // 2. Changes of existing records.
-  const patches = await sendPatches(resource, headers);
-  return { ...result, ...patches, failed: result.failed || patches.failed };
+  if (record.media_type && record.media_type !== 'media') form.append('media_type', record.media_type);
+  if (clientUuid) form.append('client_uuid', clientUuid);
+  if (linkField) form.append('link_field', linkField);
+  const name = String(record.name || 'datei');
+  const suffix = `.${extension}`;
+  form.append('datei', blob, name.toLowerCase().endsWith(suffix) ? name : name + suffix);
+  return form;
+}
+
+/** Uploads the photos and files added offline one by one; a failed one is sent again next time. */
+async function syncUploads(headers: Record<string, string>): Promise<Pick<SyncResult, 'created' | 'failed'>> {
+  const result = { created: 0, failed: false };
+  const uploads = await invoke<MediaUpload[]>('sync_take_uploads');
+  for (const upload of uploads) {
+    const store = (status: 'OK' | 'FAILED', created: unknown[], error: string | null) => invoke('sync_apply_creates', {
+      resource: 'Media', localIds: [upload.localId], status, created, error });
+    let body: FormData;
+    try {
+      body = await uploadForm(upload);
+    } catch (e) {
+      await store('FAILED', [], `Datei nicht lesbar: ${String(e)}`);
+      result.failed = true;
+      continue;
+    }
+    let response: Response;
+    try {
+      response = await window.fetch(`${API_BASE_URL}/bwd/Media/`, { method: 'POST', headers, body });
+    } catch {
+      markServerUnreachable();
+      await store('FAILED', [], 'Keine Verbindung zum Server');
+      return { ...result, failed: true };
+    }
+    if (response.status !== 201) {
+      await store('FAILED', [], `HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`);
+      result.failed = true;
+      continue;
+    }
+    await store('OK', [await response.json()], null);
+    result.created++;
+  }
+  return result;
+}
+
+/** Deletes the photos and files on the server that were deleted offline. */
+async function syncMediaDeletes(headers: Record<string, string>): Promise<Pick<SyncResult, 'sent' | 'saved' | 'failed'>> {
+  const result = { sent: 0, saved: 0, failed: false };
+  for (const id of await invoke<number[]>('sync_media_deletes')) {
+    result.sent++;
+    let response: Response;
+    try {
+      response = await window.fetch(`${API_BASE_URL}/bwd/Media/${id}/`, { method: 'DELETE', headers });
+    } catch {
+      markServerUnreachable();
+      return { ...result, failed: true };
+    }
+    // 404: somebody else deleted it already.
+    if (response.ok || response.status === 404) {
+      await deleteLocal('Media', id);
+      result.saved++;
+    } else {
+      result.failed = true;
+    }
+  }
+  return result;
 }
 
 /**
@@ -135,23 +212,60 @@ function enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
+async function runSync(headers: Record<string, string>): Promise<SyncResult[]> {
+  const results = new Map<string, SyncResult>();
+  const add = (resource: string, part: Partial<Omit<SyncResult, 'resource'>>) => {
+    const r = results.get(resource) ?? { resource, created: 0, sent: 0, saved: 0, conflicts: 0, failed: false };
+    results.set(resource, {
+      resource,
+      created: r.created + (part.created ?? 0),
+      sent: r.sent + (part.sent ?? 0),
+      saved: r.saved + (part.saved ?? 0),
+      conflicts: r.conflicts + (part.conflicts ?? 0),
+      failed: r.failed || (part.failed ?? false),
+    });
+  };
+  for (const resource of ['Untersuchungsstelle', ...FORM_RESOURCES]) {
+    const created = await syncCreates(resource, headers);
+    add(resource, created < 0 ? { failed: true } : { created });
+    if (created < 0) return [...results.values()];
+  }
+  add('Media', await syncUploads(headers));
+  // Investigations before their Stelle: one that was moved away from a deleted
+  // Stelle must not be deleted with it.
+  for (const resource of [...FORM_RESOURCES, 'Untersuchungsstelle', 'Media']) {
+    add(resource, await sendPatches(resource, headers));
+  }
+  add('Media', await syncMediaDeletes(headers));
+  return [...results.values()];
+}
+
+/** Explicit synchronization for a single resource; shared operation queue. */
 export function syncResource(resource: string, headers: Record<string, string> = {}): Promise<SyncResult> {
-  return enqueueOperation(() => syncResourceInternal(resource, headers));
+  return enqueueOperation(async () => {
+    const result: SyncResult = { resource, created: 0, sent: 0, saved: 0, conflicts: 0, failed: false };
+    if (!isTauri()) return result;
+    if (resource.toLowerCase() === 'media') {
+      const uploads = await syncUploads(headers);
+      if (uploads.failed) return { ...result, ...uploads };
+      const patches = await sendPatches(resource, headers);
+      if (patches.failed) return { ...result, ...uploads, ...patches };
+      const deletes = await syncMediaDeletes(headers);
+      return { ...result, ...uploads, sent: patches.sent + deletes.sent, saved: patches.saved + deletes.saved,
+        conflicts: patches.conflicts, failed: deletes.failed };
+    }
+    const created = await syncCreates(resource, headers);
+    if (created < 0) return { ...result, failed: true };
+    return { ...result, created, ...await sendPatches(resource, headers) };
+  });
 }
 
 let running: Promise<SyncResult[]> | null = null;
 
 /** Sends all pending changes. Concurrent calls share one run. */
 export function syncAll(headers: Record<string, string> = {}): Promise<SyncResult[]> {
-  running ??= enqueueOperation(async () => {
-    try {
-      const results: SyncResult[] = [];
-      for (const resource of SYNCED_RESOURCES) results.push(await syncResourceInternal(resource, headers));
-      return results;
-    } finally {
-      running = null;
-    }
-  });
+  if (!isTauri()) return Promise.resolve([]);
+  running ??= enqueueOperation(() => runSync(headers)).finally(() => { running = null; });
   return running;
 }
 

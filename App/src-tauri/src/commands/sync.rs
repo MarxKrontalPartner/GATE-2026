@@ -57,6 +57,19 @@ pub async fn sync_take_creates(db: State<'_, ClientDb>, resource: String) -> Res
     Ok(json!({ "endpoint": sync_spec.create_endpoint, "localIds": local_ids, "records": records }))
 }
 
+/// Photos and files to upload: `[{ localId, clientUuid, linkField, record }]`.
+/// Store each answer with `sync_apply_creates`.
+#[tauri::command]
+pub async fn sync_take_uploads(db: State<'_, ClientDb>) -> Result<Vec<Value>, String> {
+    sync::take_uploads(&db.0).await
+}
+
+/// Ids of media deleted offline. After the server deleted one, remove it with `local_delete`.
+#[tauri::command]
+pub async fn sync_media_deletes(db: State<'_, ClientDb>) -> Result<Vec<i64>, String> {
+    sync::pending_deletes(&db.0, domain_service::MEDIA_TABLE).await
+}
+
 /// Stores the answer of the bulk create: status "OK" with the created server
 /// records (same order as `local_ids`), or "FAILED" with an error text.
 #[tauri::command]

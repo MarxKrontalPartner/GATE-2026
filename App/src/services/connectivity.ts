@@ -75,7 +75,7 @@ export function watchServer(intervalMs = 30_000): void {
 }
 
 /** Resources that can be changed without a server connection. */
-const OFFLINE_EDITABLE = ['untersuchungsstelle', 'bohrkern', 'probe', 'rueckprallhammer', 'kernbohrung', 'rissbreitenmessung', 'chloridanalyse', 'druckfestigkeitspruefung'];
+const OFFLINE_EDITABLE = ['untersuchungsstelle', 'media', 'bohrkern', 'probe', 'rueckprallhammer', 'kernbohrung', 'rissbreitenmessung', 'chloridanalyse', 'druckfestigkeitspruefung'];
 
 export function isOfflineEditable(resource: string): boolean {
   return OFFLINE_EDITABLE.includes(resource.trim().toLowerCase());
