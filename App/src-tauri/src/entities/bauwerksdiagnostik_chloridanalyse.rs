@@ -13,6 +13,7 @@ pub struct Model {
     pub lufttemperatur: Option<f64>,
     pub luftfeuchte: Option<f64>,
     pub abgeschlossen: Option<bool>,
+    pub is_deleted: bool,
     pub sort_order: i32,
     pub pruefstelle: String,
     pub analyseverfahren: String,

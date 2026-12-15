@@ -8,6 +8,7 @@
   .v-checkbox .v-selection-control { min-height: 60px; }
   .v-chip { font-size: .95rem; }
   &__summary { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-bottom: 1.4rem; }
+  &__comparison:not(:empty) { margin-bottom: 1.25rem; }
   &__sections { display: grid; gap: 1.25rem; }
   &__probe-card { margin-top: .8rem; border-radius: var(--gate-control-radius) !important;
     .v-card-text { display: grid; gap: .4rem; font-size: 1rem; } }

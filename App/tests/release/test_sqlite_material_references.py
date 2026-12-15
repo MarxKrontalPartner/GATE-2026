@@ -27,8 +27,8 @@ class MaterialReferences(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
-    def test_all_nine_migrations_apply_and_foreign_key_check_is_clean(self):
-        self.assertEqual(len(list(MIGRATIONS.glob('*.sql'))), 9)
+    def test_all_eleven_migrations_apply_and_foreign_key_check_is_clean(self):
+        self.assertEqual(len(list(MIGRATIONS.glob('*.sql'))), 11)
         self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
     def test_valid_material_relation_is_stored(self):

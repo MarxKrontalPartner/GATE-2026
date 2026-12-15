@@ -43,3 +43,16 @@
 .gate-kernbohrung-page__core-feedback { margin-bottom: 1rem; }
 
 .gate-kernbohrung-page__footer-message { flex-basis: 100%; }
+
+ .gate-kernbohrung-page {
+  .conflict-field--open { --conflict-color: #9c2340; --conflict-bg: #fceef1; }
+  .conflict-field--resolved { --conflict-color: #17613a; --conflict-bg: #e8f4eb; }
+  .conflict-field--open, .conflict-field--resolved {
+    background: var(--conflict-bg); color: #202b30; outline: 1px solid var(--conflict-color); outline-offset: -1px; border-radius: 8px;
+    &.v-col { background-clip: content-box; outline: none; position: relative; }
+    &.v-col::before { content: ''; position: absolute; inset: 4px; border: 1px solid var(--conflict-color); border-radius: 8px; pointer-events: none; }
+    &:not(.v-col) { padding: 12px; }
+    .v-field { color: var(--conflict-color); }
+    .conflict-field-caption { color: var(--conflict-color); font-weight: 700; font-size: .9rem; margin-bottom: .85rem; width: 100%; padding: 4px 0; }
+  }
+}

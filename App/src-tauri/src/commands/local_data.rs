@@ -38,6 +38,11 @@ pub async fn local_update(db: State<'_, ClientDb>, resource: String, id: i64, da
 pub async fn local_delete(db: State<'_, ClientDb>, resource: String, id: i64) -> Result<(),String> {
     repo::delete(&db.0, domain_service::resource(&resource)?, id).await
 }
+/// Offline delete of a synchronized investigation (soft delete, sent with the next sync).
+#[tauri::command]
+pub async fn local_soft_delete(db: State<'_, ClientDb>, resource: String, id: i64) -> Result<(),String> {
+    repo::soft_delete(&db.0, domain_service::resource(&resource)?, id).await
+}
 #[tauri::command]
 pub async fn local_import(db: State<'_, ClientDb>, resource: String, records: Vec<Value>) -> Result<usize,String> {
     repo::import(&db.0, domain_service::resource(&resource)?, records).await

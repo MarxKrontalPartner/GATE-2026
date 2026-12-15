@@ -120,10 +120,12 @@
 
           <v-divider v-if="filteredUntersuchungsstellen.length > 0" />
 
+          <v-alert v-if="conflictError" type="warning" variant="tonal" class="mb-2">Konfliktstatus konnte nicht geladen werden.</v-alert>
           <!-- List items -->
           <template v-for="(item, index) in filteredUntersuchungsstellen" :key="item.id">
             <StructureListItem
               :item="item"
+              :conflict-count="siteConflictCount(methodsByStelle.get(item.id) ?? [])"
               :show-progress="showProgress"
               :progress="getNodeProgress(item.id)"
               :expanded="expandedUS === item.id"
@@ -232,6 +234,9 @@
 </template>
 
 <script setup lang="ts">
+import { useConflictIndicators } from '@/composables/bwd/useConflictIndicators';
+const { siteConflictCount, conflictError } = useConflictIndicators();
+
 /*
   Arbeitsbereich of a Bauwerk. An Untersuchungsstelle references the Bauwerk directly, so only
   one level is shown.

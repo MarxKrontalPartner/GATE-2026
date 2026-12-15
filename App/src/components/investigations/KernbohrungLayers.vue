@@ -1,5 +1,6 @@
 <template>
   <GateFormSection title="Schichtaufbau" description="Schichten von oben nach unten, Tiefen in Millimetern" :icon="mdiFormatListBulleted">
+    <div :class="conflictStatus?.schichtaufbau ? (conflictStatus.schichtaufbau.resolved ? 'conflict-field--resolved' : 'conflict-field--open') : undefined"><div v-if="conflictStatus?.schichtaufbau" class="conflict-field-caption" role="status">Konflikt {{ conflictStatus.schichtaufbau.number }} · {{ conflictStatus.schichtaufbau.resolved ? 'Gelöst' : 'Offen' }}</div>
     <v-alert v-if="draft.schichtaufbau.length === 0" type="info" variant="tonal" class="mb-4">
       Noch keine Schichten erfasst.
     </v-alert>
@@ -26,6 +27,7 @@
       </v-card>
     </div>
     <GateActionButton v-if="editing" intent="secondary" :prepend-icon="mdiPlus" class="mt-4" @click="add">Schicht hinzufügen</GateActionButton>
+    </div>
   </GateFormSection>
 </template>
 <script setup lang="ts">
@@ -35,7 +37,7 @@ import GateFormSection from './GateFormSection.vue';
 import NumberField from '@/components/bwd/NumberField.vue';
 import { appendKernbohrungLayer, removeKernbohrungLayer } from '@/utils/kernbohrungLayers';
 import type { KernbohrungDraft } from '@/types/kernbohrung';
-const props = defineProps<{ draft: KernbohrungDraft; editing: boolean }>();
+const props = defineProps<{ conflictStatus?: Record<string, { number: number; resolved: boolean }>; draft: KernbohrungDraft; editing: boolean }>();
 function add() { props.draft.schichtaufbau = appendKernbohrungLayer(props.draft.schichtaufbau); }
 function remove(index: number) { props.draft.schichtaufbau = removeKernbohrungLayer(props.draft.schichtaufbau, index); }
 </script>

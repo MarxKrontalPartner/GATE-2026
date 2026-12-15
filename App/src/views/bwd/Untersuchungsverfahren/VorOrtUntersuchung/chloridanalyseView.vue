@@ -6,11 +6,12 @@
     <GatePageHeader title="Chloridanalyse"
       :subtitle="`Vor-Ort-Untersuchung · ID ${currentUntersuchung.id || '–'} · ${localMode() ? 'Lokale Speicherung' : 'Nur Ansicht (Browser)'}`">
       <template #actions>
-        <GateActionButton v-if="!editing" intent="primary" :disabled="!localMode()" :prepend-icon="mdiPencil" @click="startEditing">Bearbeiten</GateActionButton>
+        <v-chip v-if="conflictFields.length" color="error" variant="tonal" size="large">{{ conflictFields.length === 1 ? '1 offener Konflikt' : `${conflictFields.length} offene Konflikte` }}</v-chip>
+        <GateActionButton v-if="!editing" :disabled="!localMode() || conflictBlocked || refreshingConflict" intent="primary" :prepend-icon="mdiPencil" @click="startEditing">Bearbeiten</GateActionButton>
         <template v-else>
           <GateActionButton intent="quiet" :disabled="saving || uploadingReport" @click="cancelEditing">Abbrechen</GateActionButton>
           <GateActionButton intent="primary" :prepend-icon="mdiContentSaveAll"
-            :loading="saving" :disabled="saving || uploadingReport" @click="saveChanges">Speichern</GateActionButton>
+            :loading="saving" :disabled="saving || uploadingReport || conflictBlocked || refreshingConflict" @click="saveChanges">Speichern</GateActionButton>
         </template>
       </template>
     </GatePageHeader>
@@ -26,7 +27,18 @@
       Alle Diagnosedaten, Proben, Material- und Bearbeiter-Zuordnungen sowie Dateien werden lokal gespeichert, auch bei Serververbindung. Die Übertragung erfolgt nur über die Bauwerk-Synchronisierung.
     </v-alert>
 
-    <div class="gate-chloridanalyse-page__sections">
+    <v-alert v-if="conflictFields.length" type="warning" variant="tonal" class="mb-4">
+      Bitte wählen Sie für jedes Konfliktfeld den gewünschten Wert.
+    </v-alert>
+    <div class="gate-chloridanalyse-page__comparison">
+      <SyncConflictNotice comparison
+  form-title="Chloridanalyse"
+  table="bauwerksdiagnostik_chloridanalyse"
+        :record-id="currentUntersuchung.id" :version="currentUntersuchung"
+        :disabled="editing || saving || creatingProbe || uploadingReport || refreshingConflict"
+        @state="onConflictState" @resolved="refreshResolvedRecord" />
+    </div>
+    <div v-show="!conflictFields.length || editing" class="gate-chloridanalyse-page__sections">
       <InvestigationBasicsFields :draft="draft" :editing="editing" :people="people"
         :allow-personnel-edit="peopleWarning === '' && people.length > 0"
         :people-loading="loadingPeople" :people-warning="peopleWarning"
@@ -107,8 +119,6 @@
         <UntersuchungsImageCard :images="Array.isArray(currentUntersuchung.bilder) ? currentUntersuchung.bilder : []"
           :enabled="attachmentControlsEnabled" />
       </GateFormSection>
-      <SyncConflictNotice table="bauwerksdiagnostik_chloridanalyse"
-        :record-id="currentUntersuchung.id" :version="currentUntersuchung" />
     </div>
 
     <div class="gate-chloridanalyse-page__footer">
@@ -118,7 +128,7 @@
           {{ editing ? 'Abbrechen' : 'Zurück' }}
         </GateActionButton>
         <GateActionButton v-if="editing" intent="primary" :prepend-icon="mdiContentSaveAll"
-          :loading="saving" :disabled="saving || uploadingReport" @click="saveChanges">Änderungen speichern</GateActionButton>
+          :loading="saving" :disabled="saving || uploadingReport || conflictBlocked || refreshingConflict" @click="saveChanges">Änderungen speichern</GateActionButton>
       </div>
     </div>
 
@@ -164,7 +174,7 @@ import UntersuchungsImageCard from '@/components/bwd/media/UntersuchungsImageCar
 import SyncConflictNotice from '@/components/bwd/SyncConflictNotice.vue';
 import { useUntersuchungenStore } from '@/store/bwd/UntersuchungsverfahrenStore';
 import { apiConnector } from '@/utils/ApiConnector';
-import { localMode } from '@/repositories/localDomainRepository';
+import { getLocal, localMode } from '@/repositories/localDomainRepository';
 import { getErrorMessage } from '@/utils/errors';
 import { chloridanalysePatch, chloridanalysePersistenceDifferences, toChloridanalyseDraft,
   validateChloridanalyseDraft } from '@/types/chloridanalyse';
@@ -207,8 +217,31 @@ const reports = ref<number[]>([]);
 const reportError = ref('');
 const error = ref('');
 const success = ref('');
+const conflictFields = ref<string[]>([]);
+const conflictBlocked = ref(false);
+const refreshingConflict = ref(false);
+const conflictRefreshFailed = ref(false);
+function onConflictState(fields: string[], blocked: boolean) {
+  conflictFields.value = fields;
+  conflictBlocked.value = blocked || conflictRefreshFailed.value;
+}
+async function refreshResolvedRecord(id: number) {
+  refreshingConflict.value = true;
+  try {
+    const fresh = await getLocal<Record<string, unknown>>('Chloridanalyse', id);
+    if (Number(currentUntersuchung.value.id) !== id) return;
+    store.currentUntersuchung = { ...fresh, type: 'chloridanalyse' } as typeof store.currentUntersuchung;
+    draft.value = toChloridanalyseDraft(fresh);
+    reports.value = [...draft.value.pruefberichte];
+    conflictRefreshFailed.value = false;
+  } catch (cause) {
+    conflictRefreshFailed.value = true;
+    conflictBlocked.value = true;
+    error.value = getErrorMessage(cause, 'Bitte Untersuchung erneut öffnen.');
+  } finally { refreshingConflict.value = false; }
+}
 const canUploadFiles = computed(() => Number.isSafeInteger(Number(currentUntersuchung.value?.id)) && Number(currentUntersuchung.value?.id) !== 0);
-const attachmentControlsEnabled = computed(() => localMode() && editing.value && !saving.value && canUploadFiles.value && !uploadingReport.value);
+const attachmentControlsEnabled = computed(() => localMode() && editing.value && !saving.value && canUploadFiles.value && !uploadingReport.value && !conflictBlocked.value && !refreshingConflict.value);
 const analyseverfahrenOptions: ChoiceOption[] = [
   { value: 'titration', title: 'Potentiometrische Titration' },
   { value: 'photometrie', title: 'Photometrie' },
@@ -260,6 +293,8 @@ watch(() => selectedProbe.value?.bohrkern, async value => {
 }, { immediate: true });
 
 function startEditing() {
+  if (!localMode() || conflictBlocked.value || refreshingConflict.value) return;
+  if (conflictBlocked.value || refreshingConflict.value) return;
   void refreshPeople();
   draft.value = toChloridanalyseDraft(currentUntersuchung.value);
   reports.value = [...draft.value.pruefberichte];
@@ -286,7 +321,7 @@ async function freshRecord(id: number): Promise<Record<string, unknown>> {
   return apiConnector.BWD.fetchUntersuchungDetailData(id, 'chloridanalyse', 'VorOrtUntersuchung') as Promise<Record<string, unknown>>;
 }
 async function saveChanges() {
-  if (!localMode() || !editing.value || saving.value) return;
+  if (!localMode() || !editing.value || saving.value || uploadingReport.value || conflictBlocked.value || refreshingConflict.value) return;
   error.value = ''; success.value = '';
   const message = validateChloridanalyseDraft(draft.value);
   if (message) { error.value = message; return; }
@@ -330,7 +365,7 @@ async function saveChanges() {
 }
 
 async function createProbe() {
-  if (!localMode() || creatingProbe.value || !editing.value) return;
+  if (!localMode() || creatingProbe.value || !editing.value || conflictBlocked.value || refreshingConflict.value) return;
   newProbeError.value = '';
   const name = newProbe.value.probenbezeichnung.trim();
   if (!name || name.length > 100) { newProbeError.value = 'Bitte eine gültige Probenbezeichnung eingeben (maximal 100 Zeichen).'; return; }

@@ -22,7 +22,7 @@ class ChloridanalyseViewSet(BaseViewSet):
         project_id = self.request.query_params.get("projekt_id")
         if project_id:
             queryset = queryset.filter(projekt=project_id)
-        return queryset
+        return self._hide_soft_deleted(queryset)
 
 
 class DruckfestigkeitspruefungViewSet(BaseViewSet):
@@ -36,7 +36,7 @@ class DruckfestigkeitspruefungViewSet(BaseViewSet):
         project_id = self.request.query_params.get("projekt_id")
         if project_id:
             queryset = queryset.filter(projekt=project_id)
-        return queryset
+        return self._hide_soft_deleted(queryset)
 
 
 class ProbeViewSet(BaseViewSet):

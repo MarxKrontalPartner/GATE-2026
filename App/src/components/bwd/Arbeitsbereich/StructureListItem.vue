@@ -20,6 +20,7 @@
     <v-list-item-subtitle class="structure-item-subtitle">
       <span>ID: {{ item.id }}</span>
       <span class="subtitle-part">{{ methodSummary }}</span>
+      <v-chip v-if="(conflictCount ?? 0) > 0" color="error" variant="tonal" size="small" class="ml-2">{{ conflictCount }} Konflikt(e)</v-chip>
       <span v-if="projektName" class="subtitle-part">{{ projektName }}</span>
     </v-list-item-subtitle>
 
@@ -127,6 +128,7 @@ interface Props {
   expanded: boolean;
   compact: boolean;
   projektName?: string;
+  conflictCount?: number;
 }
 
 const props = defineProps<Props>();

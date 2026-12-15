@@ -72,7 +72,7 @@ async function syncCreates(resource: string, headers: Record<string, string>): P
   return localIds.length;
 }
 
-export async function syncResource(resource: string, headers: Record<string, string> = {}): Promise<SyncResult> {
+async function syncResourceInternal(resource: string, headers: Record<string, string> = {}): Promise<SyncResult> {
   const result: SyncResult = { resource, created: 0, sent: 0, saved: 0, conflicts: 0, failed: false };
   if (!isTauri()) return result;
   // 1. Records created offline, so later changes refer to their server ids.
@@ -85,7 +85,19 @@ export async function syncResource(resource: string, headers: Record<string, str
   }
   result.created = created;
   // 2. Changes of existing records.
-  const { endpoint, body } = await invoke<{ endpoint: string; body: unknown[] }>('sync_take_pending', { resource });
+  const patches = await sendPatches(resource, headers);
+  return { ...result, ...patches, failed: result.failed || patches.failed };
+}
+
+/**
+ * Sends the field changes of one type (or of one record, when `id` is set)
+ * through PATCH <type>/sync/ and stores the answer.
+ */
+async function sendPatches(resource: string, headers: Record<string, string>, id?: number)
+  : Promise<Pick<SyncResult, 'sent' | 'saved' | 'conflicts' | 'failed'>> {
+  const result = { sent: 0, saved: 0, conflicts: 0, failed: false };
+  const { endpoint, body } = await invoke<{ endpoint: string; body: unknown[] }>(
+    'sync_take_pending', { resource, id: id ?? null });
   result.sent = body.length;
   if (!body.length) return result;
 
@@ -115,21 +127,81 @@ export async function syncResource(resource: string, headers: Record<string, str
   return result;
 }
 
+// Serialize synchronization and conflict resolution in this frontend instance.
+let operationTail: Promise<void> = Promise.resolve();
+function enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = operationTail.then(operation);
+  operationTail = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+export function syncResource(resource: string, headers: Record<string, string> = {}): Promise<SyncResult> {
+  return enqueueOperation(() => syncResourceInternal(resource, headers));
+}
+
 let running: Promise<SyncResult[]> | null = null;
 
 /** Sends all pending changes. Concurrent calls share one run. */
 export function syncAll(headers: Record<string, string> = {}): Promise<SyncResult[]> {
-  running ??= (async () => {
+  running ??= enqueueOperation(async () => {
     try {
       const results: SyncResult[] = [];
-      for (const resource of SYNCED_RESOURCES) results.push(await syncResource(resource, headers));
+      for (const resource of SYNCED_RESOURCES) results.push(await syncResourceInternal(resource, headers));
       return results;
     } finally {
       running = null;
     }
-  })();
+  });
   return running;
 }
 
-/** Stored conflicts (read only; nothing changes them yet). */
-export const listConflicts = () => invoke<unknown[]>('sync_list_conflicts');
+/** Stored unresolved field conflicts. */
+export interface SyncConflict {
+    conflictId: string;
+    table: string;
+    id: number;
+    field: string;
+    serverValue: unknown;
+    newValue: unknown;
+    serverVersion: number | null;
+    createdAt: string;
+}
+
+export type ConflictChoice = 'local' | 'server';
+
+export const listConflicts = () =>
+    invoke<SyncConflict[]>('sync_list_conflicts');
+
+export const resolveConflict = (
+    conflict: SyncConflict,
+    choice: ConflictChoice
+): Promise<void> => {
+    const conflictId = conflict.conflictId;
+    // Capture the displayed snapshot before waiting for any ongoing sync.
+    const expected = JSON.parse(JSON.stringify({
+        serverValue: conflict.serverValue,
+        newValue: conflict.newValue,
+        serverVersion: conflict.serverVersion,
+    }));
+    return enqueueOperation(() => invoke<void>('sync_resolve_conflict_checked', {
+        conflictId,
+        choice,
+        expected,
+    }));
+};
+
+/** Team API: check whether a record has pending local work. */
+export async function hasUnsynced(resource: string, id: number): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('sync_has_unsynced', { resource, id });
+}
+
+export async function syncRecord(resource: string, id: number, headers: Record<string, string> = {})
+  : Promise<Pick<SyncResult, 'sent' | 'saved' | 'conflicts' | 'failed'>> {
+  if (!isTauri() || id <= 0) return { sent: 0, saved: 0, conflicts: 0, failed: false };
+  return enqueueOperation(() => sendPatches(resource, headers, id));
+}
+
+/** Team's original rebase command; existing UI uses checked resolution above. */
+export const resolveConflictBase = (conflictId: string) =>
+  enqueueOperation(() => invoke<boolean>('sync_resolve_conflict', { conflictId }));

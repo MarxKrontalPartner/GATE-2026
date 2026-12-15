@@ -9,6 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.http import Http404
 from rest_framework import status, viewsets
+from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 
@@ -194,10 +195,22 @@ class UntersuchungsverfahrenViewSet(BaseViewSet):
     # Common helpers                                                        #
     # --------------------------------------------------------------------- #
 
-    def _get_instance(self, pk: str, model_name: str | None = None) -> models.Model:
+    def _include_deleted(self) -> bool:
+        return self.request.query_params.get("include_deleted") in ("1", "true")
+
+    def _visible(self, qs, include_deleted: bool = False):
+        """Hide soft-deleted rows unless they are explicitly wanted."""
+        if include_deleted or self._include_deleted() or not self.supports_soft_delete(qs.model):
+            return qs
+        return qs.filter(is_deleted=False)
+
+    def _get_instance(
+        self, pk: str, model_name: str | None = None, include_deleted: bool = False
+    ) -> models.Model:
         """
         Fetch object *pk* from the requested model or – if none specified –
         from the first concrete subclass that contains it.
+        Soft-deleted rows count as not found unless *include_deleted* is set.
         """
         if model_name:
             model = _lookup_subclass(model_name)
@@ -205,7 +218,7 @@ class UntersuchungsverfahrenViewSet(BaseViewSet):
                 raise Http404(f"Untersuchung '{model_name}' not found.")
             try:
                 # OPTIMIZATION: Use optimized queryset to avoid N+1 queries
-                qs = _optimize_queryset(model.objects.all(), model)
+                qs = _optimize_queryset(self._visible(model.objects.all(), include_deleted), model)
                 return qs.get(pk=pk)
             except model.DoesNotExist as e:
                 raise Http404(f"{model_name} pk={pk} not found.") from e
@@ -213,7 +226,7 @@ class UntersuchungsverfahrenViewSet(BaseViewSet):
         for model in get_all_category_models():
             try:
                 # OPTIMIZATION: Use optimized queryset to avoid N+1 queries
-                qs = _optimize_queryset(model.objects.all(), model)
+                qs = _optimize_queryset(self._visible(model.objects.all(), include_deleted), model)
                 return qs.get(pk=pk)
             except model.DoesNotExist:
                 continue
@@ -230,7 +243,7 @@ class UntersuchungsverfahrenViewSet(BaseViewSet):
         """
         out: dict[str, list[dict[str, Any]]] = {}
         for subclass in subclass_iter:
-            qs = subclass.objects.all()
+            qs = self._visible(subclass.objects.all())
             if projekt_id:
                 qs = qs.filter(projekt=projekt_id)
             if bauwerk_id:
@@ -265,7 +278,7 @@ class UntersuchungsverfahrenViewSet(BaseViewSet):
             if not model:
                 raise Http404(f"Untersuchung '{model_name}' not found.")
 
-            qs = model.objects.all()
+            qs = self._visible(model.objects.all())
             if projekt_id:
                 qs = qs.filter(projekt=projekt_id)
             if bauwerk_id:
@@ -376,7 +389,17 @@ class UntersuchungsverfahrenViewSet(BaseViewSet):
     partial_update = update  # same handling for now
 
     def destroy(self, request, pk=None, *args, **kwargs):
+        """Soft delete: the row is hidden but kept (see permanent_delete)."""
         model_name = request.GET.get("Untersuchung")
         obj = self._get_instance(pk, model_name)
+        self.perform_destroy(obj)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=["delete"], url_path="permanent")
+    def permanent_delete(self, request, pk=None, *args, **kwargs):
+        """DELETE Untersuchungsverfahren/<id>/permanent/?Untersuchung=<Type>
+        removes the row for good, also when it is already soft-deleted."""
+        model_name = request.GET.get("Untersuchung")
+        obj = self._get_instance(pk, model_name, include_deleted=True)
         obj.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)

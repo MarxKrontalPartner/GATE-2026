@@ -8,6 +8,9 @@
         <div class="gate-workspace-stelle__title">
           <div class="gate-workspace-stelle__eyebrow">Untersuchungsstelle {{ stelle.id }}</div>
           <h3>{{ stelle.name }}</h3>
+          <v-chip v-if="totalConflicts > 0" color="error" variant="tonal" size="small" class="mt-1 mb-1">
+            {{ totalConflicts }} Konflikt(e)
+          </v-chip>
           <p v-if="projectName" class="gate-workspace-muted">{{ projectName }}</p>
         </div>
       </div>
@@ -49,6 +52,11 @@
             <div class="gate-workspace-stelle__method-name">
               <strong>{{ getMethodDisplayName(method.type) }}</strong>
               <span>{{ method.category === 'Laboruntersuchung' ? 'Labor' : 'Vor Ort' }} · #{{ method.id }}</span>
+              <div v-if="conflictCount(method.type, method.id) > 0" class="mt-1">
+                <v-chip color="error" variant="tonal" size="small">
+                  {{ conflictCount(method.type, method.id) }} Konflikt(e)
+                </v-chip>
+              </div>
             </div>
             <GateStatusChip :status="method.abgeschlossen ? 'completed' : 'in-progress'" size="small" />
           </li>
@@ -65,6 +73,7 @@
 </template>
 <script setup lang="ts">
 import { computed } from 'vue';
+import { useConflictIndicators } from '@/composables/bwd/useConflictIndicators';
 import { mdiArrowRight, mdiMapMarkerOutline } from '@mdi/js';
 import type { IUntersuchungsstelle } from '@/types/apiInterfaces';
 import type { StelleMethod } from '@/composables/bwd/stelleMethods';
@@ -79,6 +88,8 @@ const props = defineProps<{
   methodsError: boolean;
 }>();
 defineEmits<{ open: [id: number] }>();
+const { conflictCount, siteConflictCount } = useConflictIndicators();
+const totalConflicts = computed(() => siteConflictCount(props.methods));
 const previewMethods = computed(() => props.methods.slice(0, 3));
 const moreMethods = computed(() => Math.max(props.methods.length - previewMethods.value.length, 0));
 const completed = computed(() => props.methods.filter(method => method.abgeschlossen === true).length);

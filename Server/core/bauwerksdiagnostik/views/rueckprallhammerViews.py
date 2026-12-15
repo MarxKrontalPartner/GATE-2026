@@ -18,4 +18,4 @@ class RueckprallhammerViewSet(BaseViewSet):
         if project_id:
             queryset = queryset.filter(projekt=project_id)
 
-        return queryset
+        return self._hide_soft_deleted(queryset)

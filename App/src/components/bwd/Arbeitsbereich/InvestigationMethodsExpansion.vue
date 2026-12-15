@@ -60,6 +60,7 @@
                   </v-list-item-title>
                   <v-list-item-subtitle class="method-subtitle">
                     {{ formatDate(methodItem.datum) }} · ID: {{ methodItem.id }}
+            <v-chip v-if="conflictCount(methodItem.type, methodItem.id) > 0" color="error" variant="tonal" size="small" class="ml-2">{{ conflictCount(methodItem.type, methodItem.id) }} Konflikt(e)</v-chip>
                   </v-list-item-subtitle>
                   <template #append>
                     <div class="method-status-wrapper">
@@ -93,6 +94,9 @@
 </template>
 
 <script setup lang="ts">
+import { useConflictIndicators } from '@/composables/bwd/useConflictIndicators';
+const { conflictCount } = useConflictIndicators();
+
 // The methods are passed in by the parent view.
 import { computed } from 'vue';
 import { mdiFileDocument, mdiCheck, mdiProgressClock, mdiChevronRight } from '@mdi/js';

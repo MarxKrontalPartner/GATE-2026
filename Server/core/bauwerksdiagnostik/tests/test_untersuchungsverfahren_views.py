@@ -80,6 +80,13 @@ def test_untersuchungsverfahren_crud(client, structure):
 
     deleted = client.delete(f"{URL}{uv_id}/?Untersuchung=Kernbohrung")
     assert deleted.status_code == 204
+    # DELETE is a soft delete: the row stays, hidden from the lists.
+    assert Kernbohrung.objects.get(pk=uv_id).is_deleted is True
+    after = client.get(f"{URL}?art=all&bauwerk={structure['bauwerk']}")
+    assert after.json()["VorOrtUntersuchung"]["kernbohrung"] == []
+
+    permanent = client.delete(f"{URL}{uv_id}/permanent/?Untersuchung=Kernbohrung")
+    assert permanent.status_code == 204
     assert not Kernbohrung.objects.exists()
 
 
