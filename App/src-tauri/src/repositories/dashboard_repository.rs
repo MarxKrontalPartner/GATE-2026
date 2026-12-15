@@ -96,46 +96,12 @@ async fn record_bauwerke(db: &DatabaseConnection, table: &str) -> Result<Vec<(i6
     ))).collect()
 }
 
-pub async fn snapshot(db: &DatabaseConnection) -> Result<DashboardSnapshot, String> {
-    // Load complete entities: adding a field never requires adjusting SELECT lists.
-    let items = bauwerk::Entity::find().all(db).await.map_err(|e| e.to_string())?;
-    let links = bauwerk_projekt::Entity::find().all(db).await.map_err(|e| e.to_string())?;
-    let states = record_state::Entity::find()
-        .filter(record_state::Column::EntityTable.eq(BAUWERK_TABLE))
-        .all(db).await.map_err(|e| e.to_string())?;
-    let unresolved = conflicts::Entity::find()
-        .filter(conflicts::Column::EntityTable.eq(BAUWERK_TABLE))
-        .filter(conflicts::Column::Status.eq("unresolved"))
-        .all(db).await.map_err(|e| e.to_string())?;
-    let baselines = baseline::Entity::find().all(db).await.map_err(|e| e.to_string())?;
-    let last_opened = recent::Entity::find().all(db).await.map_err(|e| e.to_string())?;
-    let remote = available::Entity::find().all(db).await.map_err(|e| e.to_string())?;
-    let last_server_check = meta::Entity::find_by_id("last_server_check".to_string())
-        .one(db).await.map_err(|e| e.to_string())?.map(|item| item.value);
-    // Per synced form table: Bauwerke with offline changes not yet sent
-    // (client_sync_changes), records created or deleted offline (status "new"/"deleted"), or open
-    // conflicts from the last sync.
-    let mut offline_changed: HashSet<i64> = HashSet::new();
-    let mut sync_conflicts: HashSet<i64> = HashSet::new();
-    let local_tables = crate::services::domain_service::SYNCED_TABLES.iter().copied()
-        .chain([crate::services::domain_service::BOHRKERN_TABLE, crate::services::domain_service::PROBE_TABLE]);
-    for table in local_tables {
-        let mut changed: HashSet<String> = changes::Entity::find()
-            .filter(changes::Column::TableName.eq(table))
-            .all(db).await.map_err(|e| e.to_string())?
-            .into_iter().map(|row| row.row_pk).collect();
-        changed.extend(record_state::Entity::find()
-            .filter(record_state::Column::EntityTable.eq(table))
-            .filter(record_state::Column::SyncStatus.is_in(["new", "deleted"]))
-            .all(db).await.map_err(|e| e.to_string())?
-            .into_iter().map(|row| row.local_pk));
-        let conflicting: HashSet<String> = conflicts::Entity::find()
-            .filter(conflicts::Column::EntityTable.eq(table))
-            .filter(conflicts::Column::Status.eq("unresolved"))
-            .all(db).await.map_err(|e| e.to_string())?
-            .into_iter().map(|row| row.local_pk).collect();
-        if changed.is_empty() && conflicting.is_empty() { continue; }
-        let owners = if table == crate::services::domain_service::STELLE_TABLE {
+/// Building ownership for queue selection; Bohrkern ownership is derived from its relations.
+pub(crate) async fn sync_record_owners(db: &DatabaseConnection, table: &str) -> Result<Vec<(i64, i64)>, String> {
+    if !crate::services::domain_service::SYNCED_TABLES.contains(&table) {
+        return Err("Unsupported synchronization table".into());
+    }
+    let owners = if table == crate::services::domain_service::STELLE_TABLE {
             crate::entities::bauwerksdiagnostik_untersuchungsstelle::Entity::find()
                 .all(db).await.map_err(|e| e.to_string())?.into_iter()
                 .map(|row| (row.id, row.bauwerk_id)).collect::<Vec<_>>()
@@ -160,6 +126,48 @@ pub async fn snapshot(db: &DatabaseConnection) -> Result<DashboardSnapshot, Stri
             crate::entities::bauwerksdiagnostik_media::Entity::find().all(db).await.map_err(|e| e.to_string())?
                 .into_iter().filter_map(|row| row.bauwerk_id.map(|building| (row.id, building))).collect()
         } else { record_bauwerke(db, table).await? };
+    Ok(owners)
+}
+
+pub async fn snapshot(db: &DatabaseConnection) -> Result<DashboardSnapshot, String> {
+    // Load complete entities: adding a field never requires adjusting SELECT lists.
+    let items = bauwerk::Entity::find().all(db).await.map_err(|e| e.to_string())?;
+    let links = bauwerk_projekt::Entity::find().all(db).await.map_err(|e| e.to_string())?;
+    let states = record_state::Entity::find()
+        .filter(record_state::Column::EntityTable.eq(BAUWERK_TABLE))
+        .all(db).await.map_err(|e| e.to_string())?;
+    let unresolved = conflicts::Entity::find()
+        .filter(conflicts::Column::EntityTable.eq(BAUWERK_TABLE))
+        .filter(conflicts::Column::Status.eq("unresolved"))
+        .all(db).await.map_err(|e| e.to_string())?;
+    let baselines = baseline::Entity::find().all(db).await.map_err(|e| e.to_string())?;
+    let last_opened = recent::Entity::find().all(db).await.map_err(|e| e.to_string())?;
+    let remote = available::Entity::find().all(db).await.map_err(|e| e.to_string())?;
+    let last_server_check = meta::Entity::find_by_id("last_server_check".to_string())
+        .one(db).await.map_err(|e| e.to_string())?.map(|item| item.value);
+    // Per synced form table: Bauwerke with offline changes not yet sent
+    // (client_sync_changes), records created or deleted offline (status "new"/"deleted"), or open
+    // conflicts from the last sync.
+    let mut offline_changed: HashSet<i64> = HashSet::new();
+    let mut sync_conflicts: HashSet<i64> = HashSet::new();
+    let local_tables = crate::services::domain_service::SYNCED_TABLES.iter().copied();
+    for table in local_tables {
+        let mut changed: HashSet<String> = changes::Entity::find()
+            .filter(changes::Column::TableName.eq(table))
+            .all(db).await.map_err(|e| e.to_string())?
+            .into_iter().map(|row| row.row_pk).collect();
+        changed.extend(record_state::Entity::find()
+            .filter(record_state::Column::EntityTable.eq(table))
+            .filter(record_state::Column::SyncStatus.is_in(["new", "deleted"]))
+            .all(db).await.map_err(|e| e.to_string())?
+            .into_iter().map(|row| row.local_pk));
+        let conflicting: HashSet<String> = conflicts::Entity::find()
+            .filter(conflicts::Column::EntityTable.eq(table))
+            .filter(conflicts::Column::Status.eq("unresolved"))
+            .all(db).await.map_err(|e| e.to_string())?
+            .into_iter().map(|row| row.local_pk).collect();
+        if changed.is_empty() && conflicting.is_empty() { continue; }
+        let owners = sync_record_owners(db, table).await?;
         for (id, bauwerk_id) in owners {
             let pk = id.to_string();
             if changed.contains(&pk) { offline_changed.insert(bauwerk_id); }

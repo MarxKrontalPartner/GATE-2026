@@ -399,7 +399,7 @@ pub(crate) async fn media_link_field<C: ConnectionTrait>(conn: &C, owner: Domain
     Ok(None)
 }
 
-async fn set_links<C: ConnectionTrait>(conn: &C, spec: DomainResource, id: i64,
+pub(crate) async fn set_links<C: ConnectionTrait>(conn: &C, spec: DomainResource, id: i64,
     input: &Map<String, Value>, replace: bool) -> Result<(), String> {
     for rel in spec.relations {
         if let Some(value) = input.get(rel.property) {
@@ -716,6 +716,14 @@ pub(crate) async fn remap_references<C: ConnectionTrait>(conn: &C, table: &str, 
         if table == STELLE_TABLE {
             for name in FORM_RESOURCES { columns.push((resource(name)?.table, "untersuchungsstelle_id")); }
             fields = &["untersuchungsstelle"];
+        } else if table == crate::services::domain_service::BOHRKERN_TABLE {
+            columns.extend([("bauwerksdiagnostik_kernbohrung", "bohrkern_id"),
+                            ("bauwerksdiagnostik_probe", "bohrkern_id")]);
+            fields = &["bohrkern"];
+        } else if table == crate::services::domain_service::PROBE_TABLE {
+            columns.extend([("bauwerksdiagnostik_chloridanalyse", "probe_id"),
+                            ("bauwerksdiagnostik_druckfestigkeitspruefung", "probe_id")]);
+            fields = &["probe"];
         }
         conn.execute_raw(stmt(format!("UPDATE {MEDIA_TABLE} SET model_pk = ? \
             WHERE model_pk = ? AND LOWER(model_name) = ?"),
@@ -727,12 +735,8 @@ pub(crate) async fn remap_references<C: ConnectionTrait>(conn: &C, table: &str, 
             quote(table), quote(column), quote(column)), vec![to.into(), from.into()]))
             .await.map_err(|e| e.to_string())?;
     }
-    for field in fields {
-        conn.execute_raw(stmt("UPDATE client_sync_changes SET new_value = ? \
-            WHERE column_name = ? AND new_value = ?".into(),
-            vec![to.to_string().into(), (*field).into(), from.to_string().into()]))
-            .await.map_err(|e| e.to_string())?;
-    }
+    crate::repositories::sync_repository::remap_pending_references(conn, fields,
+        table == MEDIA_TABLE, from, to).await?;
     Ok(())
 }
 
@@ -1051,7 +1055,7 @@ pub type RemovedFiles = Vec<String>;
 /// - An Untersuchungsstelle takes its investigations along, like on the server.
 pub async fn soft_delete(db: &DatabaseConnection, spec: DomainResource, id: i64)
     -> Result<RemovedFiles, String> {
-    if sync_spec(spec.table).is_none() || spec.table == MEDIA_TABLE {
+    if !sync_spec(spec.table).is_some_and(|s| s.fields.contains(&"is_deleted")) {
         return Err(format!("{} cannot be deleted offline", spec.table));
     }
     let txn = db.begin().await.map_err(|e| e.to_string())?;

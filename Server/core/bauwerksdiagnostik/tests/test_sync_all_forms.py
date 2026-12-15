@@ -76,9 +76,12 @@ def test_bulk_create_returns_records_in_order(client, relations, route, field, s
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("route,field,start,new", FORMS)
-def test_sync_rejects_media_and_m2m_fields(client, relations, route, field, start, new):
+def test_sync_rejects_unsupported_fields(client, relations, route, field, start, new):
     record = create(client, route, relations, field, start)
+    # The two selected forms now support relationship sync; the other forms
+    # retain their original contract.
+    patch = {"field": "id", "base": record["id"], "new": 999} if route in ("Kernbohrung", "Chloridanalyse") else {"field": "bilder", "base": [], "new": [1]}
     res = client.patch(f"/api/bwd/{route}/sync/", [
-        {"id": record["id"], "patch": [{"field": "bilder", "base": [], "new": [1]}]}
+        {"id": record["id"], "patch": [patch]}
     ], format="json")
     assert res.status_code == 400

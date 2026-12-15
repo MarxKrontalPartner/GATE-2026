@@ -45,6 +45,7 @@ pub fn run() {
             commands::sync::sync_apply_creates,
             commands::sync::sync_take_uploads,
             commands::sync::sync_media_deletes,
+            commands::sync::sync_pending_count,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

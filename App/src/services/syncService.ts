@@ -22,7 +22,9 @@ export const FORM_RESOURCES = [
   'Rueckprallhammer', 'Kernbohrung', 'Rissbreitenmessung', 'Chloridanalyse', 'Druckfestigkeitspruefung',
 ];
 
-export const SYNCED_RESOURCES = ['Untersuchungsstelle', ...FORM_RESOURCES, 'Media'];
+const CHILD_RESOURCES = ['Bohrkern', 'Probe'];
+export const SYNCED_RESOURCES = ['Untersuchungsstelle', ...CHILD_RESOURCES, ...FORM_RESOURCES, 'Media'];
+const scopeArgs = (bauwerkId?: number) => bauwerkId === undefined ? {} : { bauwerkId };
 
 export interface SyncResult {
   resource: string;
@@ -39,9 +41,9 @@ export interface SyncResult {
  * The server answers with the created records in the same order; their ids
  * replace the temporary local ids. Returns the number created, or -1 on failure.
  */
-async function syncCreates(resource: string, headers: Record<string, string>): Promise<number> {
+async function syncCreates(resource: string, headers: Record<string, string>, bauwerkId?: number): Promise<number> {
   const { endpoint, localIds, records } = await invoke<{ endpoint: string; localIds: number[]; records: unknown[] }>(
-    'sync_take_creates', { resource });
+    'sync_take_creates', { resource, ...scopeArgs(bauwerkId) });
   if (!records.length) return 0;
   let response: Response;
   try {
@@ -110,9 +112,9 @@ async function uploadForm({ localId, clientUuid, linkField, record }: MediaUploa
 }
 
 /** Uploads the photos and files added offline one by one; a failed one is sent again next time. */
-async function syncUploads(headers: Record<string, string>): Promise<Pick<SyncResult, 'created' | 'failed'>> {
+async function syncUploads(headers: Record<string, string>, bauwerkId?: number): Promise<Pick<SyncResult, 'created' | 'failed'>> {
   const result = { created: 0, failed: false };
-  const uploads = await invoke<MediaUpload[]>('sync_take_uploads');
+  const uploads = await invoke<MediaUpload[]>('sync_take_uploads', scopeArgs(bauwerkId));
   for (const upload of uploads) {
     const store = (status: 'OK' | 'FAILED', created: unknown[], error: string | null) => invoke('sync_apply_creates', {
       resource: 'Media', localIds: [upload.localId], status, created, error });
@@ -137,16 +139,23 @@ async function syncUploads(headers: Record<string, string>): Promise<Pick<SyncRe
       result.failed = true;
       continue;
     }
-    await store('OK', [await response.json()], null);
+    let row;
+    try { row = await response.json(); } catch { row = null; }
+    if (!row || !Number.isSafeInteger(row.id) || row.id <= 0) {
+      await store('FAILED', [], 'Ungültige Serverantwort für Datei');
+      result.failed = true;
+      continue;
+    }
+    await store('OK', [row], null);
     result.created++;
   }
   return result;
 }
 
 /** Deletes the photos and files on the server that were deleted offline. */
-async function syncMediaDeletes(headers: Record<string, string>): Promise<Pick<SyncResult, 'sent' | 'saved' | 'failed'>> {
+async function syncMediaDeletes(headers: Record<string, string>, bauwerkId?: number): Promise<Pick<SyncResult, 'sent' | 'saved' | 'failed'>> {
   const result = { sent: 0, saved: 0, failed: false };
-  for (const id of await invoke<number[]>('sync_media_deletes')) {
+  for (const id of await invoke<number[]>('sync_media_deletes', scopeArgs(bauwerkId))) {
     result.sent++;
     let response: Response;
     try {
@@ -170,11 +179,11 @@ async function syncMediaDeletes(headers: Record<string, string>): Promise<Pick<S
  * Sends the field changes of one type (or of one record, when `id` is set)
  * through PATCH <type>/sync/ and stores the answer.
  */
-async function sendPatches(resource: string, headers: Record<string, string>, id?: number)
+async function sendPatches(resource: string, headers: Record<string, string>, id?: number, bauwerkId?: number)
   : Promise<Pick<SyncResult, 'sent' | 'saved' | 'conflicts' | 'failed'>> {
   const result = { sent: 0, saved: 0, conflicts: 0, failed: false };
   const { endpoint, body } = await invoke<{ endpoint: string; body: unknown[] }>(
-    'sync_take_pending', { resource, id: id ?? null });
+    'sync_take_pending', { resource, id: id ?? null, ...scopeArgs(bauwerkId) });
   result.sent = body.length;
   if (!body.length) return result;
 
@@ -196,7 +205,17 @@ async function sendPatches(resource: string, headers: Record<string, string>, id
     result.failed = true;
     return result;
   }
-  const answer = await response.json();
+  let answer;
+  try { answer = await response.json(); } catch {
+    await invoke('sync_apply', { resource, status: 'FAILED', body: {}, sent: body });
+    return { ...result, failed: true };
+  }
+  if (!answer || !['OK', 'CONFLICT', 'NOT_FOUND'].includes(answer.status) ||
+      (answer.status === 'NOT_FOUND' ? !Array.isArray(answer.ids) :
+        !Array.isArray(answer.saved) || !Array.isArray(answer.conflicts))) {
+    await invoke('sync_apply', { resource, status: 'FAILED', body: {}, sent: body });
+    return { ...result, failed: true };
+  }
   await invoke('sync_apply', { resource, status: answer.status, body: answer, sent: body });
   result.saved = Array.isArray(answer.saved) ? answer.saved.length : 0;
   result.conflicts = Array.isArray(answer.conflicts) ? answer.conflicts.length : 0;
@@ -212,7 +231,7 @@ function enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
-async function runSync(headers: Record<string, string>): Promise<SyncResult[]> {
+async function runSync(headers: Record<string, string>, bauwerkId?: number): Promise<SyncResult[]> {
   const results = new Map<string, SyncResult>();
   const add = (resource: string, part: Partial<Omit<SyncResult, 'resource'>>) => {
     const r = results.get(resource) ?? { resource, created: 0, sent: 0, saved: 0, conflicts: 0, failed: false };
@@ -225,18 +244,26 @@ async function runSync(headers: Record<string, string>): Promise<SyncResult[]> {
       failed: r.failed || (part.failed ?? false),
     });
   };
-  for (const resource of ['Untersuchungsstelle', ...FORM_RESOURCES]) {
-    const created = await syncCreates(resource, headers);
+  for (const resource of ['Untersuchungsstelle', ...CHILD_RESOURCES, ...FORM_RESOURCES]) {
+    const created = await syncCreates(resource, headers, bauwerkId);
     add(resource, created < 0 ? { failed: true } : { created });
-    if (created < 0) return [...results.values()];
+    // One rejected bulk create must not block unrelated resource uploads or
+    // field-level conflict detection. Rust still defers unresolved owners.
   }
-  add('Media', await syncUploads(headers));
+  add('Media', await syncUploads(headers, bauwerkId));
   // Investigations before their Stelle: one that was moved away from a deleted
   // Stelle must not be deleted with it.
-  for (const resource of [...FORM_RESOURCES, 'Untersuchungsstelle', 'Media']) {
-    add(resource, await sendPatches(resource, headers));
+  for (const resource of [...CHILD_RESOURCES, ...FORM_RESOURCES, 'Untersuchungsstelle', 'Media']) {
+    add(resource, await sendPatches(resource, headers, undefined, bauwerkId));
   }
-  add('Media', await syncMediaDeletes(headers));
+  // Do not delete media until preceding transfers are successful. In particular,
+  // a failed or conflicting field patch may still reference the media.
+  if (![...results.values()].some(r => r.failed || r.conflicts > 0)) {
+    // Do not delete files while a dependency upload or update is deferred.
+    if (bauwerkId === undefined || (await pendingForBuilding(bauwerkId, true)) === 0) {
+      add('Media', await syncMediaDeletes(headers, bauwerkId));
+    }
+  }
   return [...results.values()];
 }
 
@@ -268,6 +295,13 @@ export function syncAll(headers: Record<string, string> = {}): Promise<SyncResul
   running ??= enqueueOperation(() => runSync(headers)).finally(() => { running = null; });
   return running;
 }
+
+/** Selected Bauwerk only; shares the queue with conflict resolution and global sync. */
+export function syncBuilding(bauwerkId: number, headers: Record<string, string> = {}): Promise<SyncResult[]> {
+  if (!isTauri() || !Number.isSafeInteger(bauwerkId) || bauwerkId <= 0) return Promise.reject(new Error('Ungültiges Bauwerk'));
+  return enqueueOperation(() => runSync(headers, bauwerkId));
+}
+export const pendingForBuilding = (bauwerkId: number, ignoreMediaDeletes = false) => invoke<number>('sync_pending_count', { bauwerkId, ignoreMediaDeletes });
 
 /** Stored unresolved field conflicts. */
 export interface SyncConflict {

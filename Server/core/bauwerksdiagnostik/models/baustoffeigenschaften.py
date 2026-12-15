@@ -49,6 +49,10 @@ class Probe(BaseModel):
         Projekt, on_delete=models.SET_NULL, blank=True, null=True
     )
 
+    version = models.PositiveIntegerField(default=1)
+    EDITABLE = ["probenbezeichnung", "bemerkung", "probendurchmesser", "probenlaenge",
+                "entnahmetiefeVon", "entnahmetiefeBis", "bauwerk_id", "projekt_id", "bohrkern", "material", "foto"]
+
     def __str__(self):
         return self.probenbezeichnung
 
@@ -82,6 +86,7 @@ class Chloridanalyse(VorOrtUntersuchung):
         "chloridgehaltZement",
         "zementgehaltAnnahme",
         "grenzwertUeberschritten",
+        "bilder", "pruefberichte", "bearbeiter",
     ]
     pruefberichte = models.ManyToManyField(
         Media, blank=True, related_name="chloridanalyse_pruefberichte"

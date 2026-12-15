@@ -34,6 +34,7 @@ class Kernbohrung(Bohrung):
         "schichtaufbau",
         "bewehrungAngeschnitten",
         "kernVollstaendig",
+        "bilder", "bearbeiter",
     ]
 
 
@@ -46,6 +47,8 @@ class Bohrkern(BaseModel):
     name = models.CharField(max_length=100, blank=True)
     material = models.ManyToManyField(Material, blank=True, related_name="bohrkerne")
     anzahlProben = models.IntegerField(blank=True, null=True)
+    version = models.PositiveIntegerField(default=1)
+    EDITABLE = ["name", "anzahlProben", "material", "fotos"]
     fotos = models.ManyToManyField(Media, blank=True, related_name="%(class)s_Bilder")
 
     def __str__(self):

@@ -125,7 +125,8 @@ class BaseViewSet(viewsets.ModelViewSet):
             data=request.data, many=isinstance(request.data, list)
         )
         serializer.is_valid(raise_exception=True)
-        serializer.save()
+        with transaction.atomic():
+            serializer.save()
         headers = self.get_success_headers(serializer.data)
         return Response(
             serializer.data, status=status.HTTP_201_CREATED, headers=headers
@@ -167,6 +168,12 @@ class BaseViewSet(viewsets.ModelViewSet):
         for op in patch:
             field, base, new = op["field"], op.get("base"), op["new"]
             current = server_data[field]
+            # M2M relation order has no meaning; the local repository sorts IDs.
+            if instance._meta.get_field(field).many_to_many:
+                if not all(isinstance(value, list) and all(type(pk) is int and pk > 0 for pk in value)
+                           for value in (base, new)):
+                    raise exceptions.ValidationError({field: "Expected a list of positive server IDs."})
+                current, base, new = sorted(set(current)), sorted(set(base)), sorted(set(new))
 
             # A photo picked offline may have been deleted on the server meanwhile.
             # The link is dropped; it must not block the other fields.

@@ -9,7 +9,7 @@ vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true, invoke }));
 vi.mock('@/router/index', () => ({ default: { currentRoute: { value: { params: {} } } } }));
 
 import { isServerOnline, markServerUnreachable } from '@/services/connectivity';
-import { syncAll } from '@/services/syncService';
+import { syncAll, syncBuilding } from '@/services/syncService';
 import { apiConnector } from '@/utils/ApiConnector';
 
 type Args = Record<string, any>;
@@ -20,6 +20,7 @@ function commands(answers: Record<string, (args: Args) => unknown> = {}) {
     if (command === 'sync_take_creates') return { endpoint: '', localIds: [], records: [] };
     if (command === 'sync_take_pending') return { endpoint: '', body: [] };
     if (command === 'sync_take_uploads' || command === 'sync_media_deletes') return [];
+    if (command === 'sync_pending_count') return 0;
     return undefined;
   });
 }
@@ -38,10 +39,62 @@ describe('syncAll', () => {
     const order = invoke.mock.calls.map(([name, args]) => `${name}:${args?.resource ?? ''}`);
     expect(order[0]).toBe('sync_take_creates:Untersuchungsstelle');
     const at = (entry: string) => order.indexOf(entry);
+    expect(at('sync_take_creates:Bohrkern')).toBeLessThan(at('sync_take_creates:Probe'));
+    expect(at('sync_take_creates:Probe')).toBeLessThan(at('sync_take_creates:Kernbohrung'));
     expect(at('sync_take_creates:Kernbohrung')).toBeLessThan(at('sync_take_uploads:'));
     expect(at('sync_take_uploads:')).toBeLessThan(at('sync_take_pending:Kernbohrung'));
     expect(at('sync_take_pending:Druckfestigkeitspruefung')).toBeLessThan(at('sync_take_pending:Untersuchungsstelle'));
     expect(order[order.length - 1]).toBe('sync_media_deletes:');
+  });
+
+  it('passes the selected Bauwerk to every queue reader', async () => {
+    commands();
+    await syncBuilding(11);
+    for (const command of ['sync_take_creates', 'sync_take_pending', 'sync_take_uploads', 'sync_media_deletes']) {
+      expect(calls(command).length).toBeGreaterThan(0);
+      expect(calls(command).every(args => args.bauwerkId === 11)).toBe(true);
+    }
+  });
+
+  it('continues independent uploads and patches after a failed Kernbohrung create', async () => {
+    const pending = [{ id: 7, patch: [{ field: 'bemerkung', base: 'alt', new: 'neu' }] }];
+    commands({
+      sync_take_creates: ({ resource }) => resource === 'Kernbohrung'
+        ? { endpoint: 'bwd/Kernbohrung/', localIds: [-19], records: [{ bohrkern: -7 }] }
+        : resource === 'Chloridanalyse'
+          ? { endpoint: 'bwd/Chloridanalyse/', localIds: [-13], records: [{ bemerkung: 'neu' }] }
+          : { endpoint: '', localIds: [], records: [] },
+      sync_take_pending: ({ resource }) => resource === 'Kernbohrung'
+        ? { endpoint: 'bwd/Kernbohrung/sync/', body: pending }
+        : { endpoint: '', body: [] },
+      sync_media_deletes: () => [31],
+    });
+    fetchMock.mockResolvedValueOnce(json({ bohrkern: ['Invalid pk'] }, 400))
+      .mockResolvedValueOnce(json([{ id: 23 }], 201))
+      .mockResolvedValueOnce(json({ status: 'CONFLICT', saved: [], conflicts: [{ id: 7 }] }, 409));
+    const results = await syncAll();
+    expect(results.find(r => r.resource === 'Kernbohrung')).toMatchObject({ failed: true, sent: 1, conflicts: 1 });
+    expect(results.find(r => r.resource === 'Chloridanalyse')).toMatchObject({ created: 1, failed: false });
+    expect(calls('sync_apply_creates').map(a => [a.resource, a.status])).toEqual([
+      ['Kernbohrung', 'FAILED'], ['Chloridanalyse', 'OK'],
+    ]);
+    expect(calls('sync_take_uploads')).toHaveLength(1);
+    expect(calls('sync_apply')).toEqual([{ resource: 'Kernbohrung', status: 'CONFLICT',
+      body: { status: 'CONFLICT', saved: [], conflicts: [{ id: 7 }] }, sent: pending }]);
+    expect(calls('sync_media_deletes')).toHaveLength(0);
+  });
+
+  it('defers media deletions when field changes conflict even if uploads succeed', async () => {
+    commands({
+      sync_take_pending: ({ resource }) => resource === 'Kernbohrung'
+        ? { endpoint: 'bwd/Kernbohrung/sync/', body: [{ id: 7, patch: [] }] }
+        : { endpoint: '', body: [] },
+      sync_media_deletes: () => [31],
+    });
+    fetchMock.mockResolvedValueOnce(json({ status: 'CONFLICT', saved: [], conflicts: [{ id: 7 }] }, 409));
+    const results = await syncAll();
+    expect(results.find(r => r.resource === 'Kernbohrung')).toMatchObject({ conflicts: 1, failed: false });
+    expect(calls('sync_media_deletes')).toHaveLength(0);
   });
 
   it('uploads each photo on its own and keeps the failed one', async () => {

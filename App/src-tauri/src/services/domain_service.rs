@@ -85,7 +85,8 @@ pub const MEDIA_LINK_TABLES: &[&str] = &[
 
 /// Synced fields that refer to another synchronized record. While that record
 /// has a temporary (negative) id, the field cannot be sent.
-pub const SYNCED_REFERENCES: &[&str] = &["untersuchungsstelle", "titelBild", "pruefbericht"];
+pub const SYNCED_REFERENCES: &[&str] = &["untersuchungsstelle", "bohrkern", "probe", "titelBild", "pruefbericht"];
+pub const SYNCED_MEDIA_ARRAYS: &[&str] = &["bilder", "pruefberichte", "foto", "fotos"];
 
 /// `model_name` (lower case) of media that belong to a record of `table`.
 pub fn media_model_name(table: &str) -> &str {
@@ -115,7 +116,7 @@ pub fn resource(name: &str) -> Result<DomainResource, String> {
 }
 
 /// Field-level sync configuration for one domain table.
-/// `fields` must match the server model's `EDITABLE` list (API names, no M2M).
+/// `fields` must match the server model's `EDITABLE` list (API names).
 #[derive(Clone, Copy)]
 pub struct SyncSpec {
     /// Path of the Django sync action, relative to the API base URL.
@@ -126,7 +127,7 @@ pub struct SyncSpec {
 }
 
 // Sync field lists: must match the server models' EDITABLE lists (API names,
-// no M2M fields). Media links (bilder, …) are set when the file is uploaded. Common fields first, then the form's own.
+// including the selected forms' M2M fields). Media links are also set when files are uploaded.
 const RUECK_SYNC_FIELDS: &[&str] = &[
     "hammertyp", "schlagrichtung", "oberflaecheGeschliffen", "kalibriertAm",
     "messreihe", "medianRueckprallwert", "datum", "zeit", "bemerkung",
@@ -137,7 +138,7 @@ const KERN_SYNC_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
     "untersuchungsstelle", "projekt", "bauwerk", "titelBild",
     "durchmesser", "bohrlaenge", "neigungswinkel", "kuehlung", "verschlussmaterial",
-    "bohrkern", "schichtaufbau", "bewehrungAngeschnitten", "kernVollstaendig",
+    "bohrkern", "schichtaufbau", "bewehrungAngeschnitten", "kernVollstaendig", "bilder", "bearbeiter",
 ];
 const RISS_SYNC_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
@@ -148,7 +149,7 @@ const CHLOR_SYNC_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
     "untersuchungsstelle", "projekt", "bauwerk", "titelBild",
     "probe", "pruefstelle", "analyseverfahren", "chloridgehaltZement",
-    "zementgehaltAnnahme", "grenzwertUeberschritten",
+    "zementgehaltAnnahme", "grenzwertUeberschritten", "bilder", "pruefberichte", "bearbeiter",
 ];
 const DRUCK_SYNC_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
@@ -172,6 +173,8 @@ pub const SYNCED_TABLES: &[&str] = &[
     "bauwerksdiagnostik_druckfestigkeitspruefung",
     STELLE_TABLE,
     MEDIA_TABLE,
+    BOHRKERN_TABLE,
+    PROBE_TABLE,
 ];
 
 /// Tables whose local edits are recorded in the outbox and sent as patches.
@@ -190,6 +193,8 @@ pub fn sync_spec(table: &str) -> Option<SyncSpec> {
         STELLE_TABLE =>
             ("bwd/Untersuchungsstelle/sync/", "bwd/Untersuchungsstelle/", STELLE_SYNC_FIELDS),
         MEDIA_TABLE => ("bwd/Media/sync/", "bwd/Media/", MEDIA_SYNC_FIELDS),
+        BOHRKERN_TABLE => ("bwd/Bohrkern/sync/", "bwd/Bohrkern/", BOHRKERN_LOCAL_FIELDS),
+        PROBE_TABLE => ("bwd/Probe/sync/", "bwd/Probe/", PROBE_LOCAL_FIELDS),
         _ => return None,
     };
     Some(SyncSpec { endpoint, create_endpoint, fields })
@@ -203,11 +208,11 @@ const STELLE_LOCAL_FIELDS: &[&str] = &[
 ];
 pub const BOHRKERN_TABLE: &str = "bauwerksdiagnostik_bohrkern";
 pub const PROBE_TABLE: &str = "bauwerksdiagnostik_probe";
-const BOHRKERN_LOCAL_FIELDS: &[&str] = &["name", "anzahlProben", "material"];
+const BOHRKERN_LOCAL_FIELDS: &[&str] = &["name", "anzahlProben", "material", "fotos"];
 const PROBE_LOCAL_FIELDS: &[&str] = &["probenbezeichnung", "bemerkung", "probendurchmesser", "probenlaenge",
-    "entnahmetiefeVon", "entnahmetiefeBis", "bauwerk_id", "projekt_id", "bohrkern", "material"];
-// Local attachment fields are deliberately separate from the server sync contract.
-// The sync integrator must handle binary upload and ID remapping before transmission.
+    "entnahmetiefeVon", "entnahmetiefeBis", "bauwerk_id", "projekt_id", "bohrkern", "material", "foto"];
+// Local tracking includes the selected forms' attachment fields. The sync
+// repository defers references until their server IDs are available.
 const KERN_LOCAL_FIELDS: &[&str] = &[
     "datum", "zeit", "bemerkung", "lufttemperatur", "luftfeuchte", "abgeschlossen", "is_deleted",
     "untersuchungsstelle", "projekt", "bauwerk", "durchmesser", "bohrlaenge", "neigungswinkel",

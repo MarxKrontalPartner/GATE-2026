@@ -98,7 +98,7 @@ import DashboardBauwerkList from '@/components/dashboard/DashboardBauwerkList.vu
 import BauwerkCreateCard from '@/components/bauwerkCards/BauwerkCreateCard.vue';
 import FeedbackFeedComponent from '@/components/FeedbackFeedComponent.vue';
 import { downloadBauwerk } from '@/services/offlinePreparation';
-import { syncAll } from '@/services/syncService';
+import { syncBuilding, pendingForBuilding } from '@/services/syncService';
 import { isServerOnline } from '@/services/connectivity';
 import { getErrorMessage } from '@/utils/errors';
 import { getMethodDisplayName } from '@/utils/UntersuchungsverfahrenRegistry';
@@ -150,25 +150,26 @@ async function synchronize(name: string, id: number) {
   try {
     if (!(await isServerOnline(true))) throw new Error('Keine Verbindung zum Server.');
     // 1. Send the offline changes.
-    const results = await syncAll();
-    const sent = results.reduce((n, r) => n + r.sent, 0);
+    const results = await syncBuilding(id);
+    const saved = results.reduce((n, r) => n + r.saved, 0);
     const created = results.reduce((n, r) => n + r.created, 0);
     const conflicts = results.reduce((n, r) => n + r.conflicts, 0);
     const failed = results.some((r) => r.failed);
     // 2. Download everything else of this Bauwerk from the server. Rows with
     //    unsent changes or a conflict are kept as they are and listed.
     const { records, kept } = await downloadBauwerk(id);
+    const failedResources = results.filter(r => r.failed).map(r => r.resource);
+    const pending = await pendingForBuilding(id);
     const parts = [
-      ...(created ? [`${created} neue(r) Datensatz/Datensätze angelegt`] : []),
-      !sent ? (created ? 'keine weiteren Änderungen' : 'keine offline Änderungen')
-        : failed ? 'einige Änderungen konnten nicht übertragen werden'
-        : `${sent - conflicts} Änderung(en) übertragen`,
+      `Upload für „${name}“: ${created} neu angelegt, ${saved} Änderungen bestätigt`,
+      ...(pending ? [`${pending} Datensätze noch offen`] : []),
+      ...(failed ? [`Übertragung fehlgeschlagen: ${failedResources.join(', ')}`] : []),
       ...(conflicts ? [`${conflicts} Konflikt(e) – auf dem Server inzwischen geändert`] : []),
-      `${records} Datensätze vom Server aktualisiert`,
+      `Download für „${name}“: ${records} Datensätze aktualisiert`,
     ];
-    // At least one conflict: the Bauwerk is not synchronized but in conflict.
-    snackbarText.value = (conflicts ? `„${name}“: Konflikt – nicht vollständig synchronisiert: `
-      : `„${name}“ synchronisiert: `) + `${parts.join(', ')}.` + keptNotice(kept);
+    const incomplete = failed || conflicts > 0 || kept.length > 0 || pending > 0;
+    snackbarText.value = (incomplete ? 'Synchronisierung nicht vollständig: '
+      : 'Synchronisierung ausgeführt: ') + `${parts.join('; ')}.` + keptNotice(kept);
     await dashboard.loadLocal();
   } catch (cause) {
     snackbarText.value = `Synchronisieren von „${name}“ fehlgeschlagen: ${getErrorMessage(cause, 'Unbekannter Fehler')}`;

@@ -191,7 +191,7 @@ pub(crate) async fn clear_changes<C: ConnectionTrait>(c: &C, table: &str, id: i6
 pub async fn has_unsynced<C: ConnectionTrait>(c: &C, table: &str, id: i64) -> Result<bool, String> {
     Ok(has_pending(c, table, &id.to_string()).await?
         || has_open_conflict(c, table, id).await?
-        || is_offline_create(c, table, id).await?)
+        || get_state(c, table, id).await?.is_some_and(|s| matches!(s.sync_status.as_str(), "new" | "deleted" | "failed")))
 }
 
 /// True when the record was created offline and is not on the server yet.
@@ -498,13 +498,11 @@ pub async fn resolve_conflict_checked(
     let mut payload = serde_json::Map::new();
     payload.insert(field.clone(), selected_value.clone());
 
-    crate::repositories::domain_repository::apply_server_row(
-        &txn,
-        spec,
-        id,
-        &Value::Object(payload),
-    )
-    .await?;
+    if spec.relations.iter().any(|r| r.property == field) {
+        crate::repositories::domain_repository::set_links(&txn, spec, id, &payload, true).await?;
+    } else {
+        crate::repositories::domain_repository::apply_server_row(&txn, spec, id, &Value::Object(payload)).await?;
+    }
 
     // Keep local: rebase the pending change against the server.
     // Keep server: remove the pending change for this field.
@@ -562,7 +560,40 @@ pub async fn resolve_conflict_checked(
 
 /// True when `field` refers to a record that so far only exists on this device.
 fn is_temporary_reference(field: &str, value: &Value) -> bool {
-    domain_service::SYNCED_REFERENCES.contains(&field) && value.as_i64().is_some_and(|id| id < 0)
+    (domain_service::SYNCED_REFERENCES.contains(&field) && value.as_i64().is_some_and(|id| id < 0))
+        || (domain_service::SYNCED_MEDIA_ARRAYS.contains(&field) && value.as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id.as_i64().is_some_and(|v| v < 0))))
+}
+
+/// Remap only fields that refer to the remapped entity, never unrelated negative IDs.
+pub(crate) async fn remap_pending_references<C: ConnectionTrait>(c: &C, fields: &[&str], media: bool,
+    from: i64, to: i64) -> Result<(), String> {
+    fn mapped(field: &str, value: &Value, fields: &[&str], media: bool, from: i64, to: i64) -> Option<Value> {
+        if fields.contains(&field) && value.as_i64() == Some(from) { return Some(json!(to)); }
+        if media && domain_service::SYNCED_MEDIA_ARRAYS.contains(&field) {
+            if let Some(ids) = value.as_array() {
+                if ids.iter().any(|id| id.as_i64() == Some(from)) {
+                    let mut new: Vec<Value> = ids.iter().map(|id| if id.as_i64() == Some(from) { json!(to) } else { id.clone() }).collect();
+                    new.sort_by_key(Value::as_i64); new.dedup();
+                    return Some(Value::Array(new));
+                }
+            }
+        }
+        None
+    }
+    for row in changes::Entity::find().all(c).await.map_err(err)? {
+        if let Some(value) = mapped(&row.column_name, &row.new_value, fields, media, from, to) {
+            let mut active = row.into_active_model(); active.new_value = Set(value);
+            active.update(c).await.map_err(err)?;
+        }
+    }
+    for row in conflicts::Entity::find().filter(conflicts::Column::Status.eq("unresolved")).all(c).await.map_err(err)? {
+        if let Some(value) = mapped(&row.column_name, &row.new_value, fields, media, from, to) {
+            let mut active = row.into_active_model(); active.new_value = Set(value);
+            active.update(c).await.map_err(err)?;
+        }
+    }
+    Ok(())
 }
 
 /// Builds the request body `[{"id": 2, "patch": [{"field", "base", "new"}]}]`
@@ -581,7 +612,8 @@ pub async fn take_pending_for<C: ConnectionTrait>(c: &C, table: &str, only: Opti
     let mut groups: Vec<(i64, Vec<changes::Model>)> = Vec::new();
     for row in change_rows(c, table, only_pk.as_deref()).await? {
         // Waits until the record it refers to was created on the server.
-        if is_temporary_reference(&row.column_name, &row.new_value) { continue; }
+        if !order.contains(&row.column_name.as_str()) || is_temporary_reference(&row.column_name, &row.new_value)
+            || is_temporary_reference(&row.column_name, &row.server_value) { continue; }
         let id: i64 = row.row_pk.parse().map_err(err)?;
         match groups.iter_mut().find(|(g, _)| *g == id) {
             Some((_, rows)) => rows.push(row),
@@ -649,13 +681,9 @@ pub async fn apply_response<C: ConnectionTrait>(c: &C, spec: DomainResource, sta
     match status {
         "OK" | "CONFLICT" => {}
         "NOT_FOUND" => {
-            // The server saved nothing. Records it does not know can never be
-            // synced: their changes are removed. The others are sent again later.
+            // A missing server row is not permission to discard local edits.
+            // Keep them protected for explicit recovery/reconciliation.
             for id in body["ids"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
-                let pk = id.to_string();
-                for row in change_rows(c, table, Some(&pk)).await? {
-                    delete_change(c, table, &row.column_name, &pk).await?;
-                }
                 set_state(c, table, id, "failed", None, false).await?;
             }
             return Ok(());
@@ -752,7 +780,7 @@ pub async fn apply_response<C: ConnectionTrait>(c: &C, spec: DomainResource, sta
 /// its own), the server version and media. Media are uploaded after their record
 /// exists and are linked then; see also `MEDIA_FIELDS_AFTER_CREATE`.
 const NOT_SENT_ON_CREATE: &[&str] = &["id", "version", "bilder", "messprotokolle", "pruefberichte",
-    "media", "titelBild", "pruefbericht"];
+    "media", "titelBild", "pruefbericht", "fotos", "foto"];
 
 /// Single media fields of a record created offline: sent as a field change once
 /// the record and the media are on the server.
@@ -806,13 +834,38 @@ async fn create_rows<C: ConnectionTrait>(c: &C, table: &str, statuses: &[&str])
 /// "sending" by an interrupted sync are sent again. Investigations whose
 /// Untersuchungsstelle is not on the server yet wait for the next sync.
 pub async fn take_creates(db: &DatabaseConnection, spec: DomainResource) -> Result<Vec<(i64, Value)>, String> {
+    take_creates_scoped(db, spec, None).await
+}
+
+pub(crate) async fn building_ids(db: &DatabaseConnection, table: &str, building: Option<i64>)
+    -> Result<Option<std::collections::HashSet<i64>>, String> {
+    let Some(building) = building else { return Ok(None); };
+    if building <= 0 { return Err("Invalid Bauwerk ID".into()); }
+    Ok(Some(crate::repositories::dashboard_repository::sync_record_owners(db, table).await?
+        .into_iter().filter(|(_, b)| *b == building).map(|(id, _)| id).collect()))
+}
+
+pub async fn take_creates_scoped(db: &DatabaseConnection, spec: DomainResource, building: Option<i64>) -> Result<Vec<(i64, Value)>, String> {
+    let scope = building_ids(db, spec.table, building).await?;
     let mut creates = Vec::new();
     for row in create_rows(db, spec.table, &["pending", "sending"]).await? {
         let id = row.local_pk.parse::<i64>().map_err(err)?;
+        if scope.as_ref().is_some_and(|ids| !ids.contains(&id)) { continue; }
         let mut record = crate::repositories::domain_repository::get(db, spec, id).await?;
-        if is_temporary_reference("untersuchungsstelle", &record["untersuchungsstelle"]) { continue; }
+        if ["untersuchungsstelle", "bohrkern", "probe"].iter()
+            .any(|field| is_temporary_reference(field, &record[*field])) { continue; }
         if let Some(fields) = record.as_object_mut() {
-            for field in NOT_SENT_ON_CREATE { fields.remove(*field); }
+            let supported = domain_service::sync_spec(spec.table).map(|s| s.fields).unwrap_or(&[]);
+            for field in NOT_SENT_ON_CREATE {
+                // Existing positive media IDs can be linked at create time. Only
+                // local-only files wait for their own uploads; other forms retain
+                // the original upload-and-link contract.
+                if domain_service::SYNCED_MEDIA_ARRAYS.contains(field) && supported.contains(field) {
+                    if let Some(Value::Array(ids)) = fields.get_mut(*field) {
+                        ids.retain(|id| id.as_i64().is_some_and(|id| id > 0));
+                    }
+                } else { fields.remove(*field); }
+            }
         }
         mark_sending(db, row).await?;
         creates.push((id, record));
@@ -835,14 +888,27 @@ async fn mark_sending<C: ConnectionTrait>(c: &C, row: outbox::Model) -> Result<(
 /// `linkField` is the field of the record (e.g. "bilder") it belongs to.
 /// The answers are stored with `apply_creates`.
 pub async fn take_uploads(db: &DatabaseConnection) -> Result<Vec<Value>, String> {
+    take_uploads_scoped(db, None).await
+}
+
+pub async fn take_uploads_scoped(db: &DatabaseConnection, building: Option<i64>) -> Result<Vec<Value>, String> {
     use crate::repositories::domain_repository as repo;
     let spec = domain_service::resource("Media")?;
+    let scope = building_ids(db, spec.table, building).await?;
     let mut uploads = Vec::new();
     for row in create_rows(db, spec.table, &["pending", "sending"]).await? {
         let id = row.local_pk.parse::<i64>().map_err(err)?;
+        if scope.as_ref().is_some_and(|ids| !ids.contains(&id)) { continue; }
         let record = repo::get(db, spec, id).await?;
         let owner_id = record["model_pk"].as_i64().ok_or("Media without record")?;
         if owner_id < 0 { continue; }
+        if building.is_some() {
+            // Legacy metadata can disagree with the actual owner's building.
+            // Keep such files queued rather than upload them under the wrong scope.
+            let Ok(owner) = domain_service::resource(record["model_name"].as_str().unwrap_or_default()) else { continue; };
+            if !domain_service::SYNCED_TABLES.contains(&owner.table) { continue; }
+            if building_ids(db, owner.table, building).await?.is_some_and(|ids| !ids.contains(&owner_id)) { continue; }
+        }
         let link_field = match domain_service::resource(record["model_name"].as_str().unwrap_or_default()) {
             Ok(owner) => repo::media_link_field(db, owner, owner_id, id).await?,
             Err(_) => None,
@@ -899,18 +965,41 @@ pub async fn apply_creates(db: &DatabaseConnection, spec: DomainResource, local_
             let server_id = row["id"].as_i64().ok_or("Created record without id")?;
             use crate::repositories::domain_repository as repo;
             let mut server_row = row.clone();
-            let local_row = repo::find(&txn, spec, *local).await?;
+            let local_row = repo::get(&txn, spec, *local).await?;
+            let uploaded_link = if table == domain_service::MEDIA_TABLE {
+                match (domain_service::resource(local_row["model_name"].as_str().unwrap_or_default()), local_row["model_pk"].as_i64()) {
+                    (Ok(owner), Some(owner_id)) if owner_id > 0 => repo::media_link_field(&txn, owner, owner_id, *local).await?
+                        .map(|field| (owner.table, owner_id, field)),
+                    _ => None,
+                }
+            } else { None };
             // An upload whose answer got lost may have been downloaded meanwhile.
             if spec.table == domain_service::MEDIA_TABLE && repo::find(&txn, spec, server_id).await?.is_some() {
                 repo::delete_record(&txn, spec, server_id).await?;
             }
             repo::remap_id(&txn, spec, *local, server_id).await?;
             repo::remap_references(&txn, table, *local, server_id).await?;
-            for field in MEDIA_FIELDS_AFTER_CREATE {
-                let value = local_row.as_ref().map(|r| r[*field].clone()).unwrap_or(Value::Null);
+            // The media POST also adds its link on Django. Rebase only that
+            // known self-authored addition, not unrelated remote changes.
+            if let Some((owner_table, owner_id, field)) = uploaded_link {
+                if let Some(change) = find_change(&txn, owner_table, field, &owner_id.to_string()).await? {
+                    if let Some(base) = change.server_value.as_array() {
+                        let mut base = base.clone();
+                        base.push(json!(server_id)); base.sort_by_key(Value::as_i64); base.dedup();
+                        let mut active = change.into_active_model();
+                        active.server_value = Set(Value::Array(base));
+                        active.update(&txn).await.map_err(err)?;
+                    }
+                }
+            }
+            let supported = domain_service::sync_spec(table).map(|s| s.fields).unwrap_or(&[]);
+            for field in MEDIA_FIELDS_AFTER_CREATE.iter().chain(domain_service::SYNCED_MEDIA_ARRAYS.iter()) {
+                if !supported.contains(field) { continue; }
+                let value = &local_row[*field];
                 if value.is_null() { continue; }
+                let base = row.get(*field).cloned().unwrap_or_else(|| if value.is_array() { json!([]) } else { Value::Null });
                 if let Some(fields) = server_row.as_object_mut() { fields.remove(*field); }
-                set_change(&txn, table, &server_id.to_string(), field, &Value::Null, &value).await?;
+                set_change(&txn, table, &server_id.to_string(), field, &base, value).await?;
             }
             repo::apply_server_row(&txn, spec, server_id, &server_row).await?;
             let status = open_status(&txn, table, server_id).await?;
@@ -1613,7 +1702,7 @@ mod tests {
     }
 
     #[test]
-    fn not_found_removes_changes_of_unknown_record() {
+    fn not_found_preserves_changes_of_unknown_record() {
         tauri::async_runtime::block_on(async {
             let db = test_db().await;
             seed(&db).await;
@@ -1621,7 +1710,8 @@ mod tests {
             let sent = take_pending(&db, TABLE).await.unwrap();
             apply_response(&db, spec(), "NOT_FOUND", &json!({"status": "NOT_FOUND", "ids": [5]}), &sent)
                 .await.unwrap();
-            assert!(rows(&db).await.is_empty());
+            assert_eq!(rows(&db).await.len(), 1);
+            assert!(has_unsynced(&db, TABLE, 5).await.unwrap());
             assert_eq!(record_state(&db).await.sync_status, "failed");
         });
     }
@@ -1791,6 +1881,49 @@ mod tests {
 
     async fn status_of(db: &DatabaseConnection, table: &str, id: i64) -> Option<String> {
         get_state(db, table, id).await.unwrap().map(|s| s.sync_status)
+    }
+
+    #[test]
+    fn child_creates_are_scoped_and_remap_investigations_and_pending_values() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            let building = any_bauwerk(&db).await;
+            let other = repo::create(&db, domain_service::resource("Bauwerk").unwrap(),
+                json!({"bezeichnung": "Other"})).await.unwrap()["id"].as_i64().unwrap();
+            let core_spec = domain_service::resource("Bohrkern").unwrap();
+            let probe_spec = domain_service::resource("Probe").unwrap();
+            let drill_spec = domain_service::resource("Kernbohrung").unwrap();
+            let chlor_spec = domain_service::resource("Chloridanalyse").unwrap();
+            let core = repo::create(&db, core_spec, json!({"name": "Core"})).await.unwrap()["id"].as_i64().unwrap();
+            let sample = repo::create(&db, probe_spec, json!({"probenbezeichnung": "P", "bohrkern": core,
+                "bauwerk_id": building})).await.unwrap()["id"].as_i64().unwrap();
+            let drill = repo::create(&db, drill_spec, json!({"bauwerk": building,
+                "bohrkern": core, "datum": "2026-12-15", "sort_order": 1})).await.unwrap()["id"].as_i64().unwrap();
+            let chlor = repo::create(&db, chlor_spec, json!({"bauwerk": building,
+                "probe": sample, "datum": "2026-12-15", "sort_order": 1})).await.unwrap()["id"].as_i64().unwrap();
+            let other_sample = repo::create(&db, probe_spec, json!({"probenbezeichnung": "Other",
+                "bauwerk_id": other})).await.unwrap()["id"].as_i64().unwrap();
+            assert!(take_creates_scoped(&db, drill_spec, Some(building)).await.unwrap().is_empty());
+            assert!(take_creates_scoped(&db, chlor_spec, Some(building)).await.unwrap().is_empty());
+            assert!(take_creates_scoped(&db, probe_spec, Some(building)).await.unwrap().is_empty());
+            let cores = take_creates_scoped(&db, core_spec, Some(building)).await.unwrap();
+            assert_eq!(cores.len(), 1); assert_eq!(cores[0].0, core);
+            apply_creates(&db, core_spec, &[core], "OK", &[json!({"id": 71, "version": 1, "name": "Core"})], None).await.unwrap();
+            assert_eq!(repo::get(&db, drill_spec, drill).await.unwrap()["bohrkern"], json!(71));
+            let probes = take_creates_scoped(&db, probe_spec, Some(building)).await.unwrap();
+            assert_eq!(probes.len(), 1); assert_eq!(probes[0].0, sample);
+            assert_eq!(probes[0].1["bohrkern"], json!(71));
+            apply_creates(&db, probe_spec, &[sample], "OK", &[json!({"id": 81, "version": 1, "probenbezeichnung": "P"})], None).await.unwrap();
+            assert_eq!(repo::get(&db, chlor_spec, chlor).await.unwrap()["probe"], json!(81));
+            assert_eq!(get_state(&db, probe_spec.table, other_sample).await.unwrap().unwrap().sync_status, "new");
+            assert_eq!(take_creates_scoped(&db, drill_spec, Some(building)).await.unwrap()[0].1["bohrkern"], json!(71));
+            assert_eq!(take_creates_scoped(&db, chlor_spec, Some(building)).await.unwrap()[0].1["probe"], json!(81));
+            apply_creates(&db, chlor_spec, &[chlor], "OK", &[json!({"id": 92, "version": 1, "probe": 81})], None).await.unwrap();
+            set_change(&db, chlor_spec.table, "92", "bilder", &json!([]), &json!([-2, 4])).await.unwrap();
+            assert!(take_pending(&db, chlor_spec.table).await.unwrap().is_empty());
+            remap_pending_references(&db, &["titelBild", "pruefbericht"], true, -2, 300).await.unwrap();
+            assert_eq!(take_pending(&db, chlor_spec.table).await.unwrap()[0]["patch"][0]["new"], json!([4, 300]));
+        });
     }
 
     #[test]

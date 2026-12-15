@@ -118,11 +118,12 @@ class MediaViewSet(BaseViewSet):
         field_name = self.request.data.get("link_field")
         if not field_name:
             return
-        owner_model = (
-            Untersuchungsstelle
-            if media.model_name.lower() == "untersuchungsstelle"
-            else _lookup_subclass(media.model_name)
-        )
+        from core.bauwerksdiagnostik.models.bohrung import Bohrkern
+        from core.bauwerksdiagnostik.models.baustoffeigenschaften import Probe
+        owner_model = {"untersuchungsstelle": Untersuchungsstelle,
+                       "bohrkern": Bohrkern, "probe": Probe}.get(media.model_name.lower())
+        if owner_model is None:
+            owner_model = _lookup_subclass(media.model_name)
         link_fields = {
             field.name
             for field in (owner_model._meta.many_to_many if owner_model else [])
