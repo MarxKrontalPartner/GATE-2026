@@ -1540,6 +1540,118 @@ mod tests {
     }
 
     #[test]
+    fn explicit_resolution_requires_each_displayed_snapshot_value() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            let open = list_open(&db).await.unwrap();
+            let id = open[0]["conflictId"].as_str().unwrap();
+            let before = rows(&db).await;
+            let record = repo::get(&db, spec(), 5).await.unwrap();
+            let revision = record_state(&db).await.local_revision;
+            for field in ["serverValue", "newValue", "serverVersion"] {
+                for replacement in [None, Some(json!("outdated"))] {
+                    let mut expected = open[0].clone();
+                    match replacement {
+                        None => { expected.as_object_mut().unwrap().remove(field); }
+                        Some(value) => { expected[field] = value; }
+                    }
+                    for choice in ["local", "server"] {
+                        let error = resolve_conflict_checked(&db, id, choice, &expected).await.unwrap_err();
+                        assert!(error.contains("Conflict values have changed"), "{field}: {error}");
+                    }
+                }
+            }
+            assert_eq!(rows(&db).await, before);
+            assert_eq!(list_open(&db).await.unwrap(), open);
+            assert_eq!(repo::get(&db, spec(), 5).await.unwrap(), record);
+            assert_eq!(record_state(&db).await.local_revision, revision);
+        });
+    }
+
+    #[test]
+    fn explicit_resolution_rejects_unknown_conflict_without_changes() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            conflict_on_hammertyp(&db).await;
+            let open = list_open(&db).await.unwrap();
+            let before = rows(&db).await;
+            let record = repo::get(&db, spec(), 5).await.unwrap();
+            for choice in ["local", "server"] {
+                let error = resolve_conflict_checked(&db, "missing-conflict", choice, &open[0]).await.unwrap_err();
+                assert!(error.contains("Conflict not found"));
+            }
+            assert_eq!(rows(&db).await, before);
+            assert_eq!(list_open(&db).await.unwrap(), open);
+            assert_eq!(repo::get(&db, spec(), 5).await.unwrap(), record);
+            assert_eq!(record_state(&db).await.sync_status, "conflict");
+        });
+    }
+
+    #[test]
+    fn explicit_resolution_cannot_reverse_an_already_resolved_choice() {
+        tauri::async_runtime::block_on(async {
+            for first in ["local", "server"] {
+                let db = test_db().await;
+                conflict_on_hammertyp(&db).await;
+                let open = list_open(&db).await.unwrap();
+                let id = open[0]["conflictId"].as_str().unwrap();
+                resolve_conflict_checked(&db, id, first, &open[0]).await.unwrap();
+                let before = rows(&db).await;
+                let record = repo::get(&db, spec(), 5).await.unwrap();
+                let revision = record_state(&db).await.local_revision;
+                for retry in ["local", "server"] {
+                    let error = resolve_conflict_checked(&db, id, retry, &open[0]).await.unwrap_err();
+                    assert!(error.contains("already been resolved"));
+                }
+                assert_eq!(rows(&db).await, before);
+                assert_eq!(repo::get(&db, spec(), 5).await.unwrap(), record);
+                assert_eq!(record_state(&db).await.local_revision, revision);
+                assert!(list_open(&db).await.unwrap().is_empty());
+                let stored = conflicts::Entity::find_by_id(id.to_string()).one(&db).await.unwrap().unwrap();
+                assert_eq!(stored.status, format!("resolved_{first}"));
+            }
+        });
+    }
+
+    #[test]
+    fn explicit_resolution_keeps_other_field_conflicts_open() {
+        tauri::async_runtime::block_on(async {
+            let db = test_db().await;
+            seed(&db).await;
+            edit(&db, json!({"hammertyp": "pendel", "bemerkung": "Local note", "abgeschlossen": true})).await;
+            let sent = take_pending(&db, TABLE).await.unwrap();
+            apply_response(&db, spec(), "CONFLICT", &json!({"status": "CONFLICT", "saved": [],
+                "conflicts": [{"id": 5, "version": 6, "conflicts": [
+                    {"field": "hammertyp", "server_value": "L"},
+                    {"field": "bemerkung", "server_value": "Server note"}
+                ]}]}), &sent).await.unwrap();
+            let open = list_open(&db).await.unwrap();
+            assert_eq!(open.len(), 2);
+            // Locate by field, independently of conflict ordering.
+            let hammer = open.iter().find(|r| r["field"] == "hammertyp").unwrap();
+            let note = open.iter().find(|r| r["field"] == "bemerkung").unwrap();
+            resolve_conflict_checked(&db, hammer["conflictId"].as_str().unwrap(), "server", hammer).await.unwrap();
+            assert_eq!(list_open(&db).await.unwrap(), vec![note.clone()]);
+            assert_eq!(record_state(&db).await.sync_status, "conflict");
+            assert_eq!(rows(&db).await, vec![
+                ("abgeschlossen".into(), json!(false), json!(true)),
+                ("bemerkung".into(), json!("Messstelle 1"), json!("Local note")),
+            ]);
+            let record = repo::get(&db, spec(), 5).await.unwrap();
+            assert_eq!(record["hammertyp"], json!("L"));
+            assert_eq!(record["bemerkung"], json!("Local note"));
+            resolve_conflict_checked(&db, note["conflictId"].as_str().unwrap(), "local", note).await.unwrap();
+            assert!(list_open(&db).await.unwrap().is_empty());
+            assert_eq!(record_state(&db).await.sync_status, "pending");
+            assert_eq!(rows(&db).await, vec![
+                ("abgeschlossen".into(), json!(false), json!(true)),
+                ("bemerkung".into(), json!("Server note"), json!("Local note")),
+            ]);
+        });
+    }
+
+    #[test]
     fn saving_after_conflict_keeps_the_old_base_and_the_conflict() {
         tauri::async_runtime::block_on(async {
             let db = test_db().await;
